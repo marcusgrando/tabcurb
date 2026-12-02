@@ -42,7 +42,7 @@ With the Native Host, periodic sweeps evaluate Chrome's memory as a percentage o
 2. **From `idleEvictionPercent` up to but excluding `sizeEvictionPercent` (defaults 80% and 100%).** Each pass discards up to two eligible tabs in least-recently-used order, regardless of how recently they were used.
 3. **At or above `sizeEvictionPercent` (default `100%`) of budget:** Discards heaviest loaded tabs first (by JS heap, DOM node count, and media weight) when optional Weighted Eviction is enabled, falling back to oldest idle first when Weighted Eviction is disabled, up to 2 tabs per sweep pass.
 
-On Chrome startup (`startupSweep`, default `true`), TabCurb still discards non-protected background tabs immediately so the browser starts with minimal RAM.
+On Chrome startup (`startupSweep`, default `true`), TabCurb discards unprotected background tabs immediately, including restored tabs still loading, without waiting on per-tab script inspection. A 15-second startup settle window catches tabs that commit URLs, finish loading, or are restored by extensions after `onStartup`, while sparing tabs that were active at startup, activated by the user, or opened with an `openerTabId`.
 
 Each check reads memory again before selecting the next batch. Even after reaching the size threshold, eviction continues across checks until the reading falls below the lower threshold or no eligible tabs remain. The two-tab cap gives Chrome time to release discarded renderers between checks.
 
@@ -105,7 +105,7 @@ A tab is never discarded if any enabled protection matches:
 - Unsaved form edits (`protectUnsavedForms`, when Weighted Eviction is enabled)
 - Active HTTP uploads (`protectActiveUploads`, off by default, when Active upload detection is enabled)
 - URL matches user allowlist (domain or glob pattern)
-- Loading tabs (`tab.status === "loading"`)
+- Loading tabs (`tab.status === "loading"`) during regular sweeps and manual actions
 - Internal browser pages (`chrome://`, `chrome-extension://`, `chrome-search://`, `devtools://`, `edge://`, `about:`)
 - Offline state when `skipWhenOffline` is enabled (default `true`)
 

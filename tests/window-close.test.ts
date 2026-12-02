@@ -913,3 +913,170 @@ test("discardTabSafely fails closed on inspection timeout while automatic sweeps
     restore();
   }
 });
+
+test("onStartup discards loading background tabs without waiting on hung executeScript calls", async () => {
+  const { listeners, localData, restore } = await worker();
+  const discarded: number[] = [];
+  let executeScriptCalls = 0;
+  try {
+    localData["tabCurb.folderSyncOptedIn"] = false;
+    const startupTabs = [
+      { id: 1, index: 0, url: "https://mail.test/", title: "Mail", windowId: 5, groupId: -1, active: true, discarded: false, audible: false, pinned: false, status: "complete" },
+      { id: 2, index: 1, url: "https://workona.com/tab-a", title: "Sheets", windowId: 5, groupId: -1, active: false, discarded: false, audible: false, pinned: false, status: "loading" },
+      { id: 3, index: 2, url: "https://workona.com/tab-b", title: "Docs", windowId: 5, groupId: -1, active: false, discarded: false, audible: false, pinned: false, status: "complete" },
+      { id: 4, index: 3, url: "https://pinned.test/", title: "Pinned", windowId: 5, groupId: -1, active: false, discarded: false, audible: false, pinned: true, status: "loading" },
+      { id: 5, index: 4, url: "https://lazy.test/", title: "Lazy", windowId: 5, groupId: -1, active: false, discarded: false, audible: false, pinned: false, status: "unloaded" },
+    ];
+    Object.assign(chrome, {
+      permissions: { contains: async () => true },
+      scripting: {
+        getRegisteredContentScripts: async () => [{ id: "tabcurb-form-observer" }],
+        executeScript: () => {
+          executeScriptCalls++;
+          // Simulate slow/hung renderers during Chrome startup CPU load.
+          return new Promise(() => {});
+        },
+      },
+    });
+    Object.assign(chrome.tabs, {
+      query: async () => startupTabs,
+      get: async (id: number) => startupTabs.find((t) => t.id === id),
+      discard: async (id: number) => {
+        const t = startupTabs.find((x) => x.id === id)!;
+        t.discarded = true;
+        discarded.push(id);
+        return t;
+      },
+    });
+
+    await listeners.startup!();
+    expect(discarded).toEqual([2, 3]);
+    expect(executeScriptCalls).toBe(0);
+  } finally {
+    restore();
+  }
+});
+
+test("startup settle window discards late-committing and extension-restored tabs while sparing user-touched tabs", async () => {
+  const { listeners, localData, restore } = await worker();
+  const discarded: number[] = [];
+  try {
+    const oldTimestamp = Date.now() - 208 * 60 * 60_000;
+    localData["tabCurb.folderSyncOptedIn"] = false;
+    localData["tabCurb.activityByUrl"] = {
+      "https://workona.com/delayed-commit": oldTimestamp,
+      "https://workona.com/retry-on-complete": oldTimestamp,
+      "https://workona.com/late-created": oldTimestamp,
+    };
+    const startupTabs: Array<Record<string, any>> = [
+      { id: 1, index: 0, url: "https://active.test/", title: "Active", windowId: 5, groupId: -1, active: true, discarded: false, audible: false, pinned: false, status: "complete" },
+      // Empty URL at onStartup (navigation has not committed yet).
+      { id: 2, index: 1, url: "", title: "", windowId: 5, groupId: -1, active: false, discarded: false, audible: false, pinned: false, status: "loading" },
+      // Chrome rejects discard while still loading before initial commit, succeeds once complete.
+      { id: 3, index: 2, url: "https://workona.com/retry-on-complete", title: "Retry", windowId: 5, groupId: -1, active: false, discarded: false, audible: false, pinned: false, status: "loading" },
+    ];
+    let tab3Attempts = 0;
+    Object.assign(chrome, {
+      permissions: { contains: async () => false },
+      system: { memory: { getInfo: async () => ({ capacity: 16 * 1024 ** 3, availableCapacity: 8 * 1024 ** 3 }) } },
+    });
+    Object.assign(chrome.runtime, { getPlatformInfo: async () => ({ os: "mac" }) });
+    Object.assign(chrome.tabs, {
+      query: async () => startupTabs,
+      get: async (id: number) => startupTabs.find((t) => t.id === id),
+      discard: async (id: number) => {
+        const t = startupTabs.find((x) => x.id === id)!;
+        if (id === 3 && tab3Attempts++ === 0) {
+          throw new Error("Cannot discard tab before initial navigation commits");
+        }
+        t.discarded = true;
+        discarded.push(id);
+        return t;
+      },
+    });
+
+    await listeners.startup!();
+    expect(discarded).toEqual([]);
+
+    // Tab 2 commits its URL and completes loading.
+    startupTabs[1]!.url = "https://workona.com/delayed-commit";
+    startupTabs[1]!.status = "complete";
+    await listeners.updated!(2, { url: startupTabs[1]!.url, status: "complete" }, startupTabs[1]!);
+
+    // Tab 3 completes loading.
+    startupTabs[2]!.status = "complete";
+    await listeners.updated!(3, { status: "complete" }, startupTabs[2]!);
+
+    // Extension (e.g. Workona) restores a background tab with no openerTabId after onStartup.
+    const lateRestored = {
+      id: 4, index: 3, url: "https://workona.com/late-created", title: "Late Restored",
+      windowId: 5, groupId: -1, active: false, discarded: false, audible: false, pinned: false, status: "complete",
+    };
+    startupTabs.push(lateRestored);
+    await listeners.created!(lateRestored);
+
+    // User Cmd+clicks a link to open a background tab (openerTabId is set).
+    const userOpened = {
+      id: 5, index: 4, url: "https://docs.test/user-link", title: "User Link",
+      windowId: 5, groupId: -1, active: false, openerTabId: 1, discarded: false, audible: false, pinned: false, status: "complete",
+    };
+    startupTabs.push(userOpened);
+    await listeners.created!(userOpened);
+    await listeners.updated!(5, { status: "complete" }, userOpened);
+
+    // User opens and switches to Tab 6, leaving initial active Tab 1 in the background.
+    const userTab = {
+      id: 6, index: 5, url: "https://new.test/", title: "New",
+      windowId: 5, groupId: -1, active: true, discarded: false, audible: false, pinned: false, status: "complete",
+    };
+    startupTabs[0]!.active = false;
+    startupTabs.push(userTab);
+    await listeners.created!(userTab);
+    await listeners.activated!({ tabId: 6, windowId: 5 });
+
+    // Wait for debounced startup follow-up sweep.
+    await new Promise((resolve) => setTimeout(resolve, 450));
+
+    expect(discarded).toEqual([2, 3, 4]);
+    expect(startupTabs.find((t) => t.id === 1)?.discarded).toBe(false);
+    expect(startupTabs.find((t) => t.id === 5)?.discarded).toBe(false);
+    expect(startupTabs.find((t) => t.id === 6)?.discarded).toBe(false);
+
+    // Delayed restored tab 4 preserved its prior-session idle timestamp.
+    const activity = localData["tabCurb.activity"] as { byTabId: Record<string, { lastActiveAt: number }> };
+    expect(activity.byTabId["4"]?.lastActiveAt).toBe(oldTimestamp);
+  } finally {
+    restore();
+  }
+});
+
+test("startupSweep disabled skips both initial and post-startup tab discarding", async () => {
+  const { listeners, localData, restore } = await worker();
+  const discarded: number[] = [];
+  try {
+    localData["tabCurb.folderSyncOptedIn"] = false;
+    localData["tabCurb.config"] = { startupSweep: false };
+    const startupTabs: Array<Record<string, any>> = [
+      { id: 1, index: 0, url: "https://active.test/", title: "Active", windowId: 5, groupId: -1, active: true, discarded: false, audible: false, pinned: false, status: "complete" },
+      { id: 2, index: 1, url: "https://workona.com/tab-a", title: "A", windowId: 5, groupId: -1, active: false, discarded: false, audible: false, pinned: false, status: "loading" },
+    ];
+    Object.assign(chrome, {
+      permissions: { contains: async () => false },
+      system: { memory: { getInfo: async () => ({ capacity: 16 * 1024 ** 3, availableCapacity: 8 * 1024 ** 3 }) } },
+    });
+    Object.assign(chrome.runtime, { getPlatformInfo: async () => ({ os: "mac" }) });
+    Object.assign(chrome.tabs, {
+      query: async () => startupTabs,
+      get: async (id: number) => startupTabs.find((t) => t.id === id),
+      discard: async (id: number) => { discarded.push(id); },
+    });
+
+    await listeners.startup!();
+    startupTabs[1]!.status = "complete";
+    await listeners.updated!(2, { status: "complete" }, startupTabs[1]!);
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    expect(discarded).toEqual([]);
+  } finally {
+    restore();
+  }
+});

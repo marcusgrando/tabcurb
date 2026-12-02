@@ -423,14 +423,16 @@ describe("eviction engine", () => {
     expect(planned.map((p) => p.id)).toEqual([5, 4]);
   });
 
-  test("startup sweep discards all non-protected background tabs", () => {
+  test("startup sweep discards all non-protected background tabs, including loading tabs", () => {
     const cfg = sanitizeConfig({});
     const tabs = [
       makeTab(1, { active: true }),
       makeTab(2, { pinned: true }),
       makeTab(3),
       makeTab(4, { discarded: true }),
-      makeTab(5),
+      makeTab(5, { status: "loading" }),
+      makeTab(6, { url: "", status: "loading" }),
+      makeTab(7, { autoDiscardable: false, status: "loading" }),
     ];
 
     const planned = planEvictions({

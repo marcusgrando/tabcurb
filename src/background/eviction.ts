@@ -37,14 +37,20 @@ export function getMemoryBand(memory: MemorySnapshot | null, idleRatio: number, 
   return usageRatio >= idleRatio ? "idle" : "normal";
 }
 
+export interface TabProtectionOptions {
+  /** On Chrome startup, background tabs that just began loading are restored session tabs and should sleep immediately. */
+  ignoreLoading?: boolean;
+}
+
 export function getTabProtectedReason(
   tab: TabSummary,
   config: TabCurbConfig,
   sample?: TabWeightSample,
   hasActiveUpload = false,
+  options?: TabProtectionOptions,
 ): string | null {
   if (isInternalUrl(tab.url)) return "Internal";
-  if (tab.status === "loading") return "Loading";
+  if (!options?.ignoreLoading && tab.status === "loading") return "Loading";
   if (tab.kept) return "Kept";
   if (config.protectActive && tab.active) return "Active";
   if (config.protectAudible && tab.audible) return "Audio";
@@ -71,8 +77,9 @@ export function isTabProtected(
   config: TabCurbConfig,
   sample?: TabWeightSample,
   hasActiveUpload = false,
+  options?: TabProtectionOptions,
 ): boolean {
-  return getTabProtectedReason(tab, config, sample, hasActiveUpload) !== null;
+  return getTabProtectedReason(tab, config, sample, hasActiveUpload, options) !== null;
 }
 
 export interface OpenTabActions {
@@ -158,8 +165,11 @@ export function planEvictions(input: PlanEvictionsInput): TabSummary[] {
     return [];
   }
 
+  const protectionOpts = mode === "startup" ? { ignoreLoading: true } : undefined;
   const eligibleLoaded = tabs.filter(
-    (tab) => !tab.discarded && !isTabProtected(tab, config, weights.get(tab.id), uploadingTabIds?.has(tab.id) ?? false),
+    (tab) =>
+      !tab.discarded &&
+      !isTabProtected(tab, config, weights.get(tab.id), uploadingTabIds?.has(tab.id) ?? false, protectionOpts),
   );
   if (eligibleLoaded.length === 0) return [];
 

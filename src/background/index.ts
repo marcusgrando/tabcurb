@@ -131,7 +131,170 @@ const privateStorage = Promise.all([
 ]);
 const LAST_SYNC_ATTEMPT_KEY = "tabCurb.lastSyncAttempt";
 const STARTUP_RECONCILED_KEY = "tabCurb.startupReconciled";
+const STARTUP_STATE_KEY = "tabCurb.startupState";
+const STARTUP_SETTLE_WINDOW_MS = 15_000;
+const STARTUP_FOLLOWUP_DEBOUNCE_MS = 300;
 let startupReconciled = false;
+
+interface StartupSweepState {
+  until: number;
+  touchedTabIds: number[];
+}
+
+// undefined = not yet loaded from session storage; null = inactive or expired.
+let startupState: StartupSweepState | null | undefined = undefined;
+const preStartupTouchedTabIds = new Set<number>();
+const startupFailedCompleteTabIds = new Set<number>();
+let startupFollowUpTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function persistStartupState(state: StartupSweepState | null): Promise<void> {
+  startupState = state;
+  if (!chrome.storage?.session) return;
+  try {
+    if (state) {
+      await chrome.storage.session.set({ [STARTUP_STATE_KEY]: state });
+    } else {
+      await chrome.storage.session.remove(STARTUP_STATE_KEY);
+    }
+  } catch {
+    // Session storage is best-effort transient state.
+  }
+}
+
+async function getActiveStartupState(now = Date.now()): Promise<StartupSweepState | null> {
+  if (startupState === null) return null;
+  if (startupState !== undefined) {
+    if (now >= startupState.until) {
+      if (startupFollowUpTimer !== null) {
+        clearTimeout(startupFollowUpTimer);
+        startupFollowUpTimer = null;
+      }
+      startupFailedCompleteTabIds.clear();
+      void persistStartupState(null);
+      return null;
+    }
+    return startupState;
+  }
+  if (!chrome.storage?.session?.get) {
+    startupState = null;
+    return null;
+  }
+  try {
+    const stored = await chrome.storage.session.get([STARTUP_STATE_KEY, STARTUP_RECONCILED_KEY]);
+    if (stored[STARTUP_RECONCILED_KEY]) {
+      startupReconciled = true;
+    }
+    const raw = stored[STARTUP_STATE_KEY] as Partial<StartupSweepState> | undefined;
+    if (
+      raw &&
+      typeof raw.until === "number" &&
+      Number.isFinite(raw.until) &&
+      now < raw.until &&
+      Array.isArray(raw.touchedTabIds)
+    ) {
+      const touched = raw.touchedTabIds.filter((id): id is number => typeof id === "number" && Number.isFinite(id));
+      for (const id of preStartupTouchedTabIds) {
+        if (!touched.includes(id)) touched.push(id);
+      }
+      preStartupTouchedTabIds.clear();
+      startupState = { until: raw.until, touchedTabIds: touched };
+      return startupState;
+    }
+  } catch {
+    // Fall through to inactive.
+  }
+  if (startupReconciled) {
+    preStartupTouchedTabIds.clear();
+  }
+  startupState = null;
+  return null;
+}
+
+function isStartupTabTouched(tabId: number): boolean {
+  return preStartupTouchedTabIds.has(tabId) || Boolean(startupState?.touchedTabIds.includes(tabId));
+}
+
+function markStartupTabTouched(tabId: number): void {
+  if (startupState === null && startupReconciled) return;
+  if (startupState) {
+    if (!startupState.touchedTabIds.includes(tabId)) {
+      const next: StartupSweepState = {
+        until: startupState.until,
+        touchedTabIds: [...startupState.touchedTabIds, tabId],
+      };
+      void persistStartupState(next);
+    }
+    return;
+  }
+  preStartupTouchedTabIds.add(tabId);
+  if (startupState === undefined) {
+    void getActiveStartupState().then((active) => {
+      if (active && !active.touchedTabIds.includes(tabId)) {
+        void persistStartupState({
+          until: active.until,
+          touchedTabIds: [...active.touchedTabIds, tabId],
+        });
+      }
+    });
+  }
+}
+
+function replaceStartupTouchedTabId(oldTabId: number, newTabId: number): void {
+  startupFailedCompleteTabIds.delete(oldTabId);
+  if (oldTabId === newTabId) return;
+  if (preStartupTouchedTabIds.delete(oldTabId)) {
+    preStartupTouchedTabIds.add(newTabId);
+  }
+  if (startupState?.touchedTabIds.includes(oldTabId)) {
+    const nextTouched = startupState.touchedTabIds.filter((id) => id !== oldTabId);
+    if (!nextTouched.includes(newTabId)) nextTouched.push(newTabId);
+    void persistStartupState({ until: startupState.until, touchedTabIds: nextTouched });
+  }
+}
+
+async function startStartupWindow(now = Date.now()): Promise<void> {
+  if (startupFollowUpTimer !== null) {
+    clearTimeout(startupFollowUpTimer);
+    startupFollowUpTimer = null;
+  }
+  startupFailedCompleteTabIds.clear();
+  const touchedTabIds = [...preStartupTouchedTabIds];
+  preStartupTouchedTabIds.clear();
+  await persistStartupState({ until: now + STARTUP_SETTLE_WINDOW_MS, touchedTabIds });
+}
+
+async function clearStartupWindow(): Promise<void> {
+  if (startupFollowUpTimer !== null) {
+    clearTimeout(startupFollowUpTimer);
+    startupFollowUpTimer = null;
+  }
+  preStartupTouchedTabIds.clear();
+  startupFailedCompleteTabIds.clear();
+  await persistStartupState(null);
+}
+
+function scheduleStartupFollowUp(): void {
+  // Coalesce bursts without resetting endlessly so large session restores shed RAM progressively.
+  if (startupFollowUpTimer !== null) return;
+  startupFollowUpTimer = setTimeout(() => {
+    startupFollowUpTimer = null;
+    void (async () => {
+      try {
+        const config = await loadConfig();
+        if (!config.startupSweep) {
+          await clearStartupWindow();
+          return;
+        }
+        const res = await runSweep("startup", { followUp: true });
+        if (res.discarded > 0) {
+          void refreshActionBadge(config).catch(() => {});
+        }
+      } catch {
+        // Best-effort startup follow-up sweep.
+      }
+    })();
+  }, STARTUP_FOLLOWUP_DEBOUNCE_MS);
+}
 
 async function isStartupReconciled(): Promise<boolean> {
   if (startupReconciled) return true;
@@ -218,42 +381,53 @@ async function queryAllTabs(updateCache = true): Promise<TabSummary[]> {
 async function discardTabSafely(
   tabId: number,
   config: TabCurbConfig,
-  mode: "manual" | "automatic",
+  mode: "manual" | "automatic" | "startup",
   plannedLastActiveAt?: number,
 ): Promise<boolean> {
+  const protectionOpts = mode === "startup" ? { ignoreLoading: true } : undefined;
   const [initialRaw, initialKeptIds] = await Promise.all([chrome.tabs.get(tabId), loadKeptTabIds()]);
   const initialLive = toTabSummary(initialRaw, initialKeptIds);
   if (!initialLive || initialLive.discarded) return false;
+  if (mode === "startup" && isStartupTabTouched(tabId)) return false;
   if (
-    (mode === "manual" ? !computeOpenTabActions(initialLive, config).canSleep : isTabProtected(initialLive, config)) ||
+    (mode === "manual"
+      ? !computeOpenTabActions(initialLive, config).canSleep
+      : isTabProtected(initialLive, config, undefined, false, protectionOpts)) ||
     hasLiveUploadProtectionForTab(tabId)
   ) {
     return false;
   }
-  const liveProtection = await checkTabLiveProtection(tabId, config.protectUnsavedForms);
-  // Fail closed when live inspection times out so a busy tab or slow third-party iframe
-  // never loses unsaved forms, Picture-in-Picture, or screen sharing.
-  if (liveProtection.timedOut) {
-    return false;
+  let liveSample: TabWeightSample | undefined;
+  // Startup sweeps only target untouched restored background tabs, which cannot hold
+  // in-session unsaved form edits, Picture-in-Picture, or screen sharing; skipping
+  // executeScript avoids 500 ms fail-closed timeouts under browser-launch CPU contention.
+  if (mode !== "startup") {
+    const liveProtection = await checkTabLiveProtection(tabId, config.protectUnsavedForms);
+    // Fail closed when live inspection times out so a busy tab or slow third-party iframe
+    // never loses unsaved forms, Picture-in-Picture, or screen sharing.
+    if (liveProtection.timedOut) {
+      return false;
+    }
+    liveSample = {
+      jsHeapBytes: 0,
+      domNodes: 0,
+      mediaNodes: 0,
+      weightMultiplier: 1,
+      sampledAt: Date.now(),
+      hasUnsavedForm: liveProtection.hasUnsavedForm,
+      isVisible: liveProtection.isVisible,
+      hasPictureInPicture: liveProtection.hasPictureInPicture,
+    };
   }
-  const liveSample: TabWeightSample = {
-    jsHeapBytes: 0,
-    domNodes: 0,
-    mediaNodes: 0,
-    weightMultiplier: 1,
-    sampledAt: Date.now(),
-    hasUnsavedForm: liveProtection.hasUnsavedForm,
-    isVisible: liveProtection.isVisible,
-    hasPictureInPicture: liveProtection.hasPictureInPicture,
-  };
   return enqueueActivityUpdate(async () => {
     const [raw, keptIds] = await Promise.all([chrome.tabs.get(tabId), loadKeptTabIds()]);
     const live = toTabSummary(raw, keptIds);
     if (!live || live.discarded) return false;
+    if (mode === "startup" && isStartupTabTouched(tabId)) return false;
     if (
       mode === "manual"
         ? !computeOpenTabActions(live, config, liveSample).canSleep
-        : isTabProtected(live, config, liveSample)
+        : isTabProtected(live, config, liveSample, false, protectionOpts)
     ) {
       return false;
     }
@@ -268,6 +442,9 @@ async function discardTabSafely(
       return false;
     }
     const discardedTab = await chrome.tabs.discard(tabId);
+    if (discardedTab && discardedTab.discarded === false) {
+      return false;
+    }
     const nextTabId = discardedTab?.id;
     if (typeof nextTabId === "number" && nextTabId !== tabId) {
       const state = await loadActivityState({ includeUrlHistory: false });
@@ -332,14 +509,15 @@ async function maybeRunEventSweep(): Promise<void> {
 
 async function runSweep(
   mode: "sweep" | "startup" = "sweep",
-  options: { periodic?: boolean } = {},
+  options: { periodic?: boolean; followUp?: boolean } = {},
 ): Promise<{ discarded: number }> {
-  if (mode === "startup" && sweepPromise) {
+  while (mode === "startup" && sweepPromise) {
     await sweepPromise;
   }
   if (sweepInFlight || isRestoreInFlight()) return { discarded: 0 };
   sweepInFlight = true;
   const periodic = options.periodic ?? true;
+  const followUp = options.followUp ?? false;
 
   const task = (async (): Promise<{ discarded: number }> => {
   try {
@@ -408,16 +586,44 @@ async function runSweep(
       maxEvictions: mode === "sweep" ? Infinity : undefined,
     });
 
+    const activeStartup = mode === "startup" ? await getActiveStartupState(now) : null;
+    const touchedIds = new Set<number>([
+      ...preStartupTouchedTabIds,
+      ...(activeStartup?.touchedTabIds ?? []),
+    ]);
+
     let discarded = 0;
     for (const tab of evictions) {
       if (mode === "sweep" && discarded >= passLimit) break;
+      if (
+        mode === "startup" &&
+        (touchedIds.has(tab.id) ||
+          isStartupTabTouched(tab.id) ||
+          (tab.status === "complete" && startupFailedCompleteTabIds.has(tab.id)))
+      ) {
+        continue;
+      }
       try {
         const plannedLastActiveAt = mode === "sweep" && !atSizeBand ? getTabLastActiveAt(activity, tab, 0) : undefined;
-        if (await discardTabSafely(tab.id, config, "automatic", plannedLastActiveAt)) {
+        const discardMode = mode === "startup" ? "startup" : "automatic";
+        if (await discardTabSafely(tab.id, config, discardMode, plannedLastActiveAt)) {
           discarded++;
+        } else if (mode === "startup" && tab.status === "complete" && !isStartupTabTouched(tab.id)) {
+          startupFailedCompleteTabIds.add(tab.id);
         }
       } catch {
+        if (mode === "startup" && tab.status === "complete") {
+          startupFailedCompleteTabIds.add(tab.id);
+        }
         // Tab may have become active, closed, or non-discardable concurrently.
+      }
+    }
+
+    if (mode === "startup" && !followUp) {
+      // Protect tabs that were already active when Chrome opened so switching away
+      // during the startup settle window does not immediately discard them.
+      for (const tab of tabs) {
+        if (tab.active) markStartupTabTouched(tab.id);
       }
     }
 
@@ -426,13 +632,15 @@ async function runSweep(
       await savePressureEpisode(nextEpisode);
     }
 
-    const loadedCount = Math.max(0, tabs.filter((t) => !t.discarded).length - discarded);
-    const badgeThresholds = {
-      idleRatio: config.idleEvictionPercent / 100,
-      sizeRatio: config.sizeEvictionPercent / 100,
-    };
-    const updateAvailable = await getUpdateAvailable(config.checkForUpdates);
-    await updateActionBadge(memory, loadedCount, online, badgeThresholds, updateAvailable);
+    if (!followUp) {
+      const loadedCount = Math.max(0, tabs.filter((t) => !t.discarded).length - discarded);
+      const badgeThresholds = {
+        idleRatio: config.idleEvictionPercent / 100,
+        sizeRatio: config.sizeEvictionPercent / 100,
+      };
+      const updateAvailable = await getUpdateAvailable(config.checkForUpdates);
+      await updateActionBadge(memory, loadedCount, online, badgeThresholds, updateAvailable);
+    }
 
     if (mode === "sweep" && periodic && config.enableSessionSnapshots && (await isFolderSyncOptedIn())) {
       try {
@@ -686,22 +894,25 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  await Promise.all([ensureAlarm(), reconcileFormObserver(), reconcileUploadObserver()]);
   await clearKeptTabIds();
   const config = await loadConfig();
   if (config.startupSweep) {
+    await startStartupWindow(Date.now());
     await runSweep("startup");
   } else {
+    await clearStartupWindow();
     const tabs = await queryAllTabs();
     const activity = reconcileActivityOnStartup(await loadActivityState(), tabs, Date.now());
     await saveActivityState(activity);
   }
   await markStartupReconciled();
+  await Promise.all([ensureAlarm(), reconcileFormObserver(), reconcileUploadObserver()]);
   void runPeriodicSync(true);
   void maybeCheckForUpdate().then(() => refreshActionBadge()).catch(() => {});
 });
 
 chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
+  markStartupTabTouched(tabId);
   const activeCacheUpdate = enqueueActivityUpdate(() => updateCachedActiveTab(windowId, tabId));
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -723,7 +934,15 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   const tabId = tab.id;
   const url = tab.url ?? tab.pendingUrl;
   const activeWindowId = tab.active ? tab.windowId : undefined;
-  const preferHistory = !tab.active && (Boolean(tab.discarded) || tab.status === "unloaded" || !(await isStartupReconciled()));
+  const userOpened = tab.active || typeof tab.openerTabId === "number";
+  if (userOpened) {
+    markStartupTabTouched(tabId);
+  }
+  const activeStartup = await getActiveStartupState();
+  const inStartupFollowUp = !userOpened && activeStartup !== null;
+  const preferHistory =
+    !tab.active &&
+    (Boolean(tab.discarded) || tab.status === "unloaded" || !(await isStartupReconciled()) || inStartupFollowUp);
   await enqueueActivityUpdate(async () => {
     const [activity, keptIds] = await Promise.all([
       loadActivityState({ includeUrlHistory: preferHistory }),
@@ -734,10 +953,14 @@ chrome.tabs.onCreated.addListener(async (tab) => {
     const summary = toTabSummary(tab, keptIds);
     if (summary) await cacheWindowTabs([summary], true);
   });
+  if (inStartupFollowUp && !tab.discarded && tab.status !== "unloaded") {
+    scheduleStartupFollowUp();
+  }
   await maybeRunEventSweep();
 });
 
 chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+  replaceStartupTouchedTabId(removedTabId, addedTabId);
   void migrateTabUploads(removedTabId, addedTabId);
   void enqueueActivityUpdate(async () => {
     const state = await loadActivityState({ includeUrlHistory: false });
@@ -749,6 +972,9 @@ chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (tab.incognito) return;
+  if (changeInfo.url) {
+    startupFailedCompleteTabIds.delete(tabId);
+  }
   if (changeInfo.url || changeInfo.groupId !== undefined || changeInfo.pinned !== undefined) {
     await enqueueActivityUpdate(async () => {
       const summary = toTabSummary(tab, await loadKeptTabIds());
@@ -762,6 +988,17 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
         const loaded = await loadActivityState({ includeUrlHistory: false });
         await saveActivityState(recordTabVisit(loaded, tabId, nextUrl, Date.now(), tab.windowId), loaded);
       });
+    }
+  }
+  if (
+    !tab.active &&
+    !tab.discarded &&
+    tab.status !== "unloaded" &&
+    (changeInfo.status === "complete" || (typeof changeInfo.url === "string" && !isInternalUrl(changeInfo.url)))
+  ) {
+    const activeStartup = await getActiveStartupState();
+    if (activeStartup && !isStartupTabTouched(tabId) && !startupFailedCompleteTabIds.has(tabId)) {
+      scheduleStartupFollowUp();
     }
   }
 });
@@ -787,6 +1024,8 @@ chrome.tabs.onAttached.addListener((tabId) =>
 );
 
 chrome.tabs.onRemoved.addListener(async (tabId, info) => {
+  preStartupTouchedTabIds.delete(tabId);
+  startupFailedCompleteTabIds.delete(tabId);
   void forgetTabUploads(tabId);
   await enqueueActivityUpdate(async () => {
     if (!info.isWindowClosing) await forgetWindowTab(info.windowId, tabId);

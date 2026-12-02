@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   attributeRendererMemory,
+  computeChromeMemoryBreakdown,
   measureTabProcessMemory,
   mergeProcessMemorySamples,
   type FrameProcessInfo,
@@ -248,5 +249,54 @@ describe("measureTabProcessMemory and mergeProcessMemorySamples", () => {
       sharedProcessTotalBytes: 600 * MiB,
       pinnedByProtectedPeer: true,
     });
+  });
+
+  test("computeChromeMemoryBreakdown partitions renderers into open tabs vs other renderers and clamps cleanly", () => {
+    const raw = {
+      browserBytes: 490 * MiB,
+      browserCount: 1,
+      gpuBytes: 410 * MiB,
+      gpuCount: 1,
+      extensionsBytes: 640 * MiB,
+      extensionsCount: 7,
+      servicesBytes: 220 * MiB,
+      servicesCount: 5,
+      networkServiceBytes: 110 * MiB,
+      storageServiceBytes: 65 * MiB,
+      audioServiceBytes: 45 * MiB,
+      renderersBytes: 1270 * MiB,
+      renderersCount: 19,
+      otherBytes: 30 * MiB,
+      otherCount: 2,
+    };
+    const procMap = new Map([
+      [1, { processMemoryBytes: 700 * MiB, reclaimableProcessBytes: 700 * MiB, sharedProcessTabs: 1, sharedProcessTotalBytes: 700 * MiB, pinnedByProtectedPeer: false }],
+      [2, { processMemoryBytes: 420 * MiB, reclaimableProcessBytes: 420 * MiB, sharedProcessTabs: 1, sharedProcessTotalBytes: 420 * MiB, pinnedByProtectedPeer: false }],
+    ]);
+    const result = computeChromeMemoryBreakdown(raw, procMap, 2);
+    expect(result).toEqual({
+      tabsBytes: 1120 * MiB,
+      tabsCount: 2,
+      extensionsBytes: 640 * MiB,
+      extensionsCount: 7,
+      browserBytes: 490 * MiB,
+      browserCount: 1,
+      gpuBytes: 410 * MiB,
+      gpuCount: 1,
+      servicesBytes: 220 * MiB,
+      servicesCount: 5,
+      networkServiceBytes: 110 * MiB,
+      storageServiceBytes: 65 * MiB,
+      audioServiceBytes: 45 * MiB,
+      otherBytes: 180 * MiB, // (1270 - 1120) unmatched renderers + 30 other helpers
+    });
+
+    // Windows PrivateUsage can occasionally exceed WorkingSet; tabsBytes must clamp so otherBytes never goes negative.
+    const overAttributed = new Map([
+      [1, { processMemoryBytes: 1500 * MiB, reclaimableProcessBytes: 1500 * MiB, sharedProcessTabs: 1, sharedProcessTotalBytes: 1500 * MiB, pinnedByProtectedPeer: false }],
+    ]);
+    const clamped = computeChromeMemoryBreakdown(raw, overAttributed, 1);
+    expect(clamped.tabsBytes).toBe(1270 * MiB);
+    expect(clamped.otherBytes).toBe(30 * MiB);
   });
 });

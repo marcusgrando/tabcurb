@@ -1,4 +1,9 @@
-import type { TabSummary, TabWeightSample } from "../shared/types.ts";
+import type {
+  ChromeMemoryBreakdown,
+  RawChromeMemoryBreakdown,
+  TabSummary,
+  TabWeightSample,
+} from "../shared/types.ts";
 
 export interface FrameProcessInfo {
   frameId: number;
@@ -182,4 +187,39 @@ export function mergeProcessMemorySamples(
     }
   }
   return merged;
+}
+
+/**
+ * Splits Local Companion renderer totals into open tabs for this profile versus
+ * unmatched renderers (other profiles, incognito, DevTools, spare) plus helpers.
+ */
+export function computeChromeMemoryBreakdown(
+  raw: RawChromeMemoryBreakdown,
+  processMemory: Map<number, TabProcessMemory>,
+  loadedTabCount: number,
+): ChromeMemoryBreakdown {
+  let attributedTabsBytes = 0;
+  for (const proc of processMemory.values()) {
+    if (Number.isFinite(proc.processMemoryBytes) && proc.processMemoryBytes > 0) {
+      attributedTabsBytes += proc.processMemoryBytes;
+    }
+  }
+  const tabsBytes = Math.min(raw.renderersBytes, attributedTabsBytes);
+  const otherBytes = Math.max(0, raw.renderersBytes - tabsBytes) + raw.otherBytes;
+  return {
+    tabsBytes,
+    tabsCount: loadedTabCount,
+    extensionsBytes: raw.extensionsBytes,
+    extensionsCount: raw.extensionsCount,
+    browserBytes: raw.browserBytes,
+    browserCount: raw.browserCount,
+    gpuBytes: raw.gpuBytes,
+    gpuCount: raw.gpuCount,
+    servicesBytes: raw.servicesBytes,
+    servicesCount: raw.servicesCount,
+    networkServiceBytes: raw.networkServiceBytes,
+    storageServiceBytes: raw.storageServiceBytes,
+    audioServiceBytes: raw.audioServiceBytes,
+    otherBytes,
+  };
 }

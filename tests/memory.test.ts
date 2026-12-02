@@ -119,7 +119,7 @@ describe("system memory pressure without the Local Companion", () => {
     });
   });
 
-  test("older Local Companion responses without renderers remain valid", async () => {
+  test("older Local Companion responses without renderers or breakdown remain valid", async () => {
     (globalThis as { chrome?: unknown }).chrome = {
       permissions: { contains: async () => true },
       runtime: {
@@ -129,6 +129,71 @@ describe("system memory pressure without the Local Companion", () => {
     const snap = await getMemorySnapshot(DEFAULT_CONFIG, 1_000);
     expect(snap.source).toBe("native_host");
     expect(snap.renderers).toBeUndefined();
+    expect(snap.breakdown).toBeUndefined();
+  });
+
+  test("parses Local Companion process breakdown and drops malformed payloads", async () => {
+    (globalThis as { chrome?: unknown }).chrome = {
+      permissions: { contains: async () => true },
+      runtime: {
+        sendNativeMessage: async () => ({
+          ok: true,
+          chromeBytes: 3 * GiB,
+          systemTotalBytes: 16 * GiB,
+          systemAvailableBytes: 8 * GiB,
+          breakdown: {
+            browserBytes: 490 * MiB,
+            browserCount: 1,
+            gpuBytes: 410 * MiB,
+            gpuCount: 1,
+            extensionsBytes: 640 * MiB,
+            extensionsCount: 7,
+            servicesBytes: 220 * MiB,
+            servicesCount: 5,
+            networkServiceBytes: 110 * MiB,
+            storageServiceBytes: 65 * MiB,
+            audioServiceBytes: 45 * MiB,
+            renderersBytes: 1270 * MiB,
+            renderersCount: 19,
+            otherBytes: 0,
+            otherCount: 0,
+          },
+        }),
+      },
+    };
+    const snap = await getMemorySnapshot(DEFAULT_CONFIG, 1_000);
+    expect(snap.breakdown).toEqual({
+      browserBytes: 490 * MiB,
+      browserCount: 1,
+      gpuBytes: 410 * MiB,
+      gpuCount: 1,
+      extensionsBytes: 640 * MiB,
+      extensionsCount: 7,
+      servicesBytes: 220 * MiB,
+      servicesCount: 5,
+      networkServiceBytes: 110 * MiB,
+      storageServiceBytes: 65 * MiB,
+      audioServiceBytes: 45 * MiB,
+      renderersBytes: 1270 * MiB,
+      renderersCount: 19,
+      otherBytes: 0,
+      otherCount: 0,
+    });
+
+    (globalThis as { chrome?: unknown }).chrome = {
+      permissions: { contains: async () => true },
+      runtime: {
+        sendNativeMessage: async () => ({
+          ok: true,
+          chromeBytes: 3 * GiB,
+          systemTotalBytes: 16 * GiB,
+          systemAvailableBytes: 8 * GiB,
+          breakdown: { browserBytes: -1, gpuBytes: 10 },
+        }),
+      },
+    };
+    const badSnap = await getMemorySnapshot(DEFAULT_CONFIG, 1_000);
+    expect(badSnap.breakdown).toBeUndefined();
   });
 });
 

@@ -1,11 +1,23 @@
 import { buildQuickUpdateCommand } from "../shared/config.ts";
-import type { MemoryPressure, OpenTabInfo, RestoreMode, StatusPayload, UpdateAvailableInfo } from "../shared/types.ts";
+import type {
+  ChromeMemoryBreakdown,
+  MemoryPressure,
+  MemorySnapshot,
+  OpenTabInfo,
+  RestoreMode,
+  StatusPayload,
+  UpdateAvailableInfo,
+} from "../shared/types.ts";
 
 const searchInput = document.getElementById("search-input") as HTMLInputElement;
 const listEl = document.getElementById("tab-list") as HTMLElement;
 const memoryBadge = document.getElementById("memory-badge") as HTMLElement;
 const memorySource = document.getElementById("memory-source") as HTMLElement;
 const memoryBar = document.getElementById("memory-bar") as HTMLElement;
+const memorySegments = document.getElementById("memory-segments") as HTMLElement;
+const memoryLegend = document.getElementById("memory-legend") as HTMLElement;
+const btnBreakdown = document.getElementById("btn-breakdown") as HTMLButtonElement;
+const memoryBreakdownPanel = document.getElementById("memory-breakdown") as HTMLElement;
 const statLoaded = document.getElementById("stat-loaded") as HTMLElement;
 const statDiscarded = document.getElementById("stat-discarded") as HTMLElement;
 const btnDiscard = document.getElementById("btn-discard") as HTMLButtonElement;
@@ -21,6 +33,7 @@ const btnDismissUpdate = document.getElementById("btn-dismiss-update") as HTMLBu
 
 let recoverableSnapshot: StatusPayload["recoverableSnapshot"] = null;
 let updateAvailable: UpdateAvailableInfo | null = null;
+let breakdownExpanded = false;
 
 const CLOSE_ICON_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
@@ -42,8 +55,181 @@ function formatMb(bytes: number): string {
 }
 
 function formatTabMemory(bytes: number): string {
+  if (bytes <= 0) return "0 MB";
   if (bytes >= 1024 * 1024 * 1024) return formatGb(bytes);
   return formatMb(bytes);
+}
+
+function buildServicesTooltip(bd: ChromeMemoryBreakdown): string | null {
+  const parts: string[] = [];
+  if (bd.networkServiceBytes > 0) parts.push(`Network ${formatTabMemory(bd.networkServiceBytes)}`);
+  if (bd.storageServiceBytes > 0) parts.push(`Storage ${formatTabMemory(bd.storageServiceBytes)}`);
+  if (bd.audioServiceBytes > 0) parts.push(`Audio ${formatTabMemory(bd.audioServiceBytes)}`);
+  const known = bd.networkServiceBytes + bd.storageServiceBytes + bd.audioServiceBytes;
+  const remaining = Math.max(0, bd.servicesBytes - known);
+  if (remaining > 0 && parts.length > 0) parts.push(`Other ${formatTabMemory(remaining)}`);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function makeDot(colorVar: string): HTMLSpanElement {
+  const dot = document.createElement("span");
+  dot.className = "bd-dot";
+  dot.style.background = `var(${colorVar})`;
+  return dot;
+}
+
+function clearMemoryBreakdown(): void {
+  memoryBar.classList.remove("hidden");
+  memoryBar.parentElement?.classList.remove("over");
+  memorySegments.classList.add("hidden");
+  memorySegments.replaceChildren();
+  memoryLegend.classList.add("hidden");
+  memoryLegend.replaceChildren();
+  btnBreakdown.classList.add("hidden");
+  memoryBreakdownPanel.classList.add("hidden");
+  memoryBreakdownPanel.replaceChildren();
+}
+
+function renderMemoryBreakdown(memory: MemorySnapshot, bd: ChromeMemoryBreakdown): void {
+  const combinedOtherBytes = bd.servicesBytes + bd.otherBytes;
+  const denom = Math.max(1, memory.budgetBytes, memory.usedBytes);
+  const segments: Array<{ label: string; bytes: number; colorVar: string; title: string }> = [
+    {
+      label: "Tabs",
+      bytes: bd.tabsBytes,
+      colorVar: "--seg-tabs",
+      title: `Tabs (${bd.tabsCount} loaded): ${formatTabMemory(bd.tabsBytes)}`,
+    },
+    {
+      label: "Extensions",
+      bytes: bd.extensionsBytes,
+      colorVar: "--seg-ext",
+      title: `Extensions (${bd.extensionsCount} process${bd.extensionsCount === 1 ? "" : "es"}): ${formatTabMemory(bd.extensionsBytes)}`,
+    },
+    {
+      label: "Browser",
+      bytes: bd.browserBytes,
+      colorVar: "--seg-browser",
+      title: `Browser: ${formatTabMemory(bd.browserBytes)}`,
+    },
+    {
+      label: "GPU",
+      bytes: bd.gpuBytes,
+      colorVar: "--seg-gpu",
+      title: `GPU: ${formatTabMemory(bd.gpuBytes)}`,
+    },
+    {
+      label: "Other",
+      bytes: combinedOtherBytes,
+      colorVar: "--seg-other",
+      title: `Services + other renderers: ${formatTabMemory(combinedOtherBytes)}`,
+    },
+  ];
+
+  memoryBar.classList.add("hidden");
+  memoryBar.parentElement?.classList.remove("hidden");
+  memoryBar.parentElement?.classList.toggle("over", memory.overBudget);
+  memorySegments.classList.remove("hidden");
+  memorySegments.replaceChildren();
+  memoryLegend.classList.remove("hidden");
+  memoryLegend.replaceChildren();
+
+  for (const seg of segments) {
+    if (seg.bytes <= 0) continue;
+    const barSeg = document.createElement("div");
+    barSeg.className = "bar-seg";
+    barSeg.style.width = `${((seg.bytes / denom) * 100).toFixed(2)}%`;
+    barSeg.style.background = `var(${seg.colorVar})`;
+    barSeg.title = seg.title;
+    memorySegments.appendChild(barSeg);
+
+    const item = document.createElement("span");
+    item.className = "legend-item";
+    item.title = seg.title;
+    const strong = document.createElement("strong");
+    strong.textContent = formatTabMemory(seg.bytes);
+    item.append(makeDot(seg.colorVar), `${seg.label} `, strong);
+    memoryLegend.appendChild(item);
+  }
+
+  btnBreakdown.classList.remove("hidden");
+  btnBreakdown.setAttribute("aria-expanded", String(breakdownExpanded));
+  memoryBreakdownPanel.classList.toggle("hidden", !breakdownExpanded);
+  memoryBreakdownPanel.replaceChildren();
+
+  const grid = document.createElement("div");
+  grid.className = "breakdown-grid";
+  const detailRows: Array<{
+    label: string;
+    sub?: string;
+    bytes: number;
+    colorVar: string;
+    tooltip?: string | null;
+  }> = [
+    { label: "Tabs", sub: `· ${bd.tabsCount}`, bytes: bd.tabsBytes, colorVar: "--seg-tabs" },
+    {
+      label: "Extensions",
+      sub: bd.extensionsCount > 0 ? `· ${bd.extensionsCount} proc` : undefined,
+      bytes: bd.extensionsBytes,
+      colorVar: "--seg-ext",
+    },
+    { label: "Browser", bytes: bd.browserBytes, colorVar: "--seg-browser" },
+    { label: "GPU", bytes: bd.gpuBytes, colorVar: "--seg-gpu" },
+    {
+      label: "Services",
+      sub: bd.servicesCount > 0 ? `· ${bd.servicesCount} proc` : undefined,
+      bytes: bd.servicesBytes,
+      colorVar: "--seg-other",
+      tooltip: buildServicesTooltip(bd),
+    },
+    {
+      label: "Other renderers",
+      bytes: bd.otherBytes,
+      colorVar: "--seg-other",
+      tooltip: "Other profiles, incognito, DevTools, or spare renderers",
+    },
+  ];
+
+  for (const entry of detailRows) {
+    const row = document.createElement("div");
+    row.className = "bd-row";
+    if (entry.tooltip) row.title = entry.tooltip;
+
+    const left = document.createElement("span");
+    left.className = "bd-left";
+    left.append(makeDot(entry.colorVar), entry.label);
+    if (entry.sub) {
+      const sub = document.createElement("span");
+      sub.className = "bd-sub";
+      sub.textContent = entry.sub;
+      left.append(" ", sub);
+    }
+
+    const val = document.createElement("span");
+    val.className = "bd-val";
+    val.textContent = formatTabMemory(entry.bytes);
+
+    row.append(left, val);
+    grid.appendChild(row);
+  }
+
+  const hint = document.createElement("div");
+  hint.className = "bd-hint";
+  const hintText = document.createElement("span");
+  hintText.textContent = "Per-extension details: Chrome Task Manager";
+  const shortcut = document.createElement("span");
+  if (typeof navigator !== "undefined" && /\bMac\b/i.test(navigator.userAgent)) {
+    shortcut.textContent = "Window → Task Manager";
+  } else {
+    const k1 = document.createElement("kbd");
+    k1.textContent = "Shift";
+    const k2 = document.createElement("kbd");
+    k2.textContent = "Esc";
+    shortcut.append(k1, "+", k2);
+  }
+  hint.append(hintText, shortcut);
+
+  memoryBreakdownPanel.append(grid, hint);
 }
 
 function formatAge(timestamp: number): string {
@@ -125,6 +311,7 @@ async function refreshStatus(): Promise<StatusPayload> {
     memorySource.textContent = status.online ? "System memory" : "System memory (offline)";
     memoryBadge.textContent = `${PRESSURE_LABELS[pressure]} · ${formatGb(status.memory.systemAvailableBytes)} free`;
     memoryBadge.classList.toggle("over", pressure === "critical");
+    clearMemoryBreakdown();
     memoryBar.parentElement?.classList.add("hidden");
   } else if (status.memory) {
     const modeLabel = status.memory.metric === "pss" ? "Chrome PSS" : "Chrome RAM";
@@ -132,14 +319,20 @@ async function refreshStatus(): Promise<StatusPayload> {
     memoryBadge.textContent = `${formatGb(status.memory.usedBytes)} / ${formatGb(status.memory.budgetBytes)} budget`;
     memoryBadge.classList.toggle("over", status.memory.overBudget);
 
-    const pct = Math.min(100, Math.round((status.memory.usedBytes / Math.max(1, status.memory.budgetBytes)) * 100));
-    memoryBar.parentElement?.classList.remove("hidden");
-    memoryBar.style.width = `${pct}%`;
-    memoryBar.classList.toggle("over", status.memory.overBudget);
+    if (status.memoryBreakdown) {
+      renderMemoryBreakdown(status.memory, status.memoryBreakdown);
+    } else {
+      clearMemoryBreakdown();
+      const pct = Math.min(100, Math.round((status.memory.usedBytes / Math.max(1, status.memory.budgetBytes)) * 100));
+      memoryBar.parentElement?.classList.remove("hidden");
+      memoryBar.style.width = `${pct}%`;
+      memoryBar.classList.toggle("over", status.memory.overBudget);
+    }
   } else {
     memorySource.textContent = status.online ? "Memory usage" : "Memory usage (offline)";
     memoryBadge.textContent = "Unavailable";
     memoryBadge.classList.remove("over");
+    clearMemoryBreakdown();
     memoryBar.style.width = "0%";
     memoryBar.classList.remove("over");
   }
@@ -352,6 +545,12 @@ btnDiscard.addEventListener("click", async () => {
 
 btnOptions.addEventListener("click", () => {
   void chrome.runtime.openOptionsPage();
+});
+
+btnBreakdown.addEventListener("click", () => {
+  breakdownExpanded = !breakdownExpanded;
+  btnBreakdown.setAttribute("aria-expanded", String(breakdownExpanded));
+  memoryBreakdownPanel.classList.toggle("hidden", !breakdownExpanded);
 });
 
 async function executePopupRestore(mode: RestoreMode): Promise<void> {

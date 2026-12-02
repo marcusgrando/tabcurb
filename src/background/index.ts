@@ -52,7 +52,12 @@ import {
   pingNativeHost,
   savePressureEpisode,
 } from "./memory.ts";
-import { measureTabProcessMemory, mergeProcessMemorySamples } from "./process-memory.ts";
+import {
+  computeChromeMemoryBreakdown,
+  measureTabProcessMemory,
+  mergeProcessMemorySamples,
+  type TabProcessMemory,
+} from "./process-memory.ts";
 import {
   checkTabLiveProtection,
   clearSampleCache,
@@ -697,6 +702,7 @@ async function buildStatus(includeTabs = true): Promise<StatusPayload> {
     return {
       config,
       memory,
+      memoryBreakdown: null,
       online,
       loadedCount,
       discardedCount,
@@ -734,11 +740,12 @@ async function buildStatus(includeTabs = true): Promise<StatusPayload> {
         : config.weightedEviction && !memory?.renderers
           ? await loadCachedWeights(now)
           : new Map<number, TabWeightSample>();
+  let processMemory = new Map<number, TabProcessMemory>();
   if (memory?.renderers) {
     const protectedIds = new Set(
       tabs.filter((t) => isTabProtected(t, config, weights.get(t.id), uploadingTabIds.has(t.id))).map((t) => t.id),
     );
-    const processMemory = await measureTabProcessMemory(tabs, memory.renderers, protectedIds);
+    processMemory = await measureTabProcessMemory(tabs, memory.renderers, protectedIds);
     if (processMemory.size > 0) {
       weights = mergeProcessMemorySamples(weights, processMemory, now);
     }
@@ -836,9 +843,15 @@ async function buildStatus(includeTabs = true): Promise<StatusPayload> {
     updateAvailable,
   );
 
+  const memoryBreakdown =
+    memory?.source === "native_host" && memory.breakdown
+      ? computeChromeMemoryBreakdown(memory.breakdown, processMemory, loadedCount)
+      : null;
+
   return {
     config,
     memory,
+    memoryBreakdown,
     online,
     loadedCount,
     discardedCount,

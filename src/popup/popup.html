@@ -21,11 +21,22 @@
           <span id="memory-source">Memory usage</span>
           <span id="memory-badge">Loading…</span>
         </div>
-        <div class="bar-track" aria-hidden="true"><div id="memory-bar"></div></div>
-        <div class="stats">
-          <span><strong id="stat-loaded">–</strong> loaded</span>
-          <span><strong id="stat-discarded">–</strong> sleeping</span>
+        <div class="bar-track" aria-hidden="true">
+          <div id="memory-bar"></div>
+          <div id="memory-segments" class="memory-segments hidden"></div>
         </div>
+        <div id="memory-legend" class="memory-legend hidden"></div>
+        <div class="stats-row">
+          <div class="stats">
+            <span><strong id="stat-loaded">–</strong> loaded</span>
+            <span><strong id="stat-discarded">–</strong> sleeping</span>
+          </div>
+          <button id="btn-breakdown" class="breakdown-toggle hidden" type="button" aria-expanded="false" aria-controls="memory-breakdown">
+            Details
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+        </div>
+        <div id="memory-breakdown" class="breakdown-panel hidden"></div>
       </div>
     </header>
 

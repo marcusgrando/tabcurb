@@ -8,11 +8,11 @@ body {
   font-size: 13px;
 }
 header { background: var(--navy); color: var(--on-navy); }
-.masthead, .memory-line, .stats, footer, .recovery-banner, .recovery-choice, .update-banner, .update-actions {
+.masthead, .memory-line, .stats, .stats-row, footer, .recovery-banner, .recovery-choice, .update-banner, .update-actions {
   display: flex;
   align-items: center;
 }
-.masthead, .memory-line, footer { justify-content: space-between; gap: 12px; }
+.masthead, .memory-line, .stats-row, footer { justify-content: space-between; gap: 12px; }
 .masthead { padding: 14px 18px 12px; }
 .masthead .brand { font-size: 20px; }
 .masthead .brand img { width: 32px; height: 32px; }
@@ -25,16 +25,97 @@ header { background: var(--navy); color: var(--on-navy); }
 }
 #btn-options:hover { background: #26456c; }
 #btn-options:focus-visible { outline-color: var(--pale-blue); }
-.memory { margin: 0 18px; padding: 11px 0 12px; border-top: 1px solid #405a7c; }
+.memory {
+  margin: 0 18px;
+  padding: 11px 0 12px;
+  border-top: 1px solid #405a7c;
+  --seg-tabs: #7cc0ff;
+  --seg-ext: #f6b656;
+  --seg-browser: #5dd3b6;
+  --seg-gpu: #c49bff;
+  --seg-other: #8ea6c7;
+}
 .memory-line { font-variant-numeric: tabular-nums; }
 #memory-source, .stats { color: var(--pale-blue); font-size: 12px; }
 #memory-badge { font-weight: 650; }
 #memory-badge.over { color: #ffc3ba; }
 .bar-track { height: 6px; margin: 7px 0; overflow: hidden; border-radius: 2px; background: #3e597c; }
+.bar-track.over { box-shadow: 0 0 0 1px #ffad9f; }
 #memory-bar { width: 0; height: 100%; background: #88c3ff; }
 #memory-bar.over { background: #ffad9f; }
+.memory-segments { display: flex; width: 100%; height: 100%; }
+.bar-seg { height: 100%; }
+.bar-seg + .bar-seg { box-shadow: inset 1px 0 0 rgba(20, 46, 85, 0.55); }
+.memory-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin: 6px 0 7px;
+  font-size: 11.5px;
+  color: var(--pale-blue);
+  font-variant-numeric: tabular-nums;
+}
+.legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.legend-item strong { color: var(--on-navy); font-weight: 600; }
+.bd-dot { width: 7px; height: 7px; border-radius: 2px; flex: none; }
 .stats { gap: 16px; }
 .stats strong { color: var(--on-navy); font-variant-numeric: tabular-nums; }
+.breakdown-toggle {
+  gap: 4px;
+  background: transparent;
+  color: var(--pale-blue);
+  border: none;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 11.5px;
+  font-weight: 550;
+}
+.breakdown-toggle:hover { background: #26456c; color: var(--on-navy); }
+.breakdown-toggle:focus-visible { outline-color: var(--pale-blue); }
+.breakdown-toggle svg { width: 12px; height: 12px; transition: transform 0.15s ease; }
+.breakdown-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.breakdown-panel {
+  margin-top: 8px;
+  padding: 9px 11px 8px;
+  border-radius: 7px;
+  background: #0d213d;
+  border: 1px solid #2d4970;
+}
+.breakdown-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px 16px;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 420px) {
+  .breakdown-grid { grid-template-columns: 1fr; }
+}
+.bd-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.bd-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--pale-blue); }
+.bd-sub { color: #82a0c7; font-size: 11px; }
+.bd-val { font-weight: 600; color: var(--on-navy); white-space: nowrap; }
+.bd-hint {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid #243d60;
+  font-size: 11px;
+  color: #8aa7cc;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bd-hint kbd {
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--on-navy);
+  background: #213a5e;
+  border: 1px solid #3c5a84;
+  border-radius: 3px;
+  padding: 0 4px;
+}
 .search-wrap { position: relative; margin: 14px 14px 6px; }
 .search-wrap .icon { position: absolute; left: 11px; top: 11px; color: var(--muted); pointer-events: none; }
 #search-input {

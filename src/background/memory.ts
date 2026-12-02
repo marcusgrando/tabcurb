@@ -1,5 +1,5 @@
 import { MAX_DISCARDS_WITHOUT_RELIEF, computeMemoryBudgetBytes } from "../shared/config.ts";
-import type { MemoryPressure, MemorySnapshot, TabCurbConfig } from "../shared/types.ts";
+import type { MemoryPressure, MemorySnapshot, RawChromeMemoryBreakdown, TabCurbConfig } from "../shared/types.ts";
 
 export const NATIVE_HOST_NAME = "com.tabcurb.host";
 
@@ -93,7 +93,50 @@ interface NativeMemoryResponse {
   systemAvailableBytes?: number;
   metric?: string;
   renderers?: Record<string, number>;
+  breakdown?: Record<string, unknown>;
   error?: string;
+}
+
+function nonNegativeNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function parseBreakdown(raw: unknown): RawChromeMemoryBreakdown | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const browserBytes = nonNegativeNumber(obj.browserBytes);
+  const gpuBytes = nonNegativeNumber(obj.gpuBytes);
+  const extensionsBytes = nonNegativeNumber(obj.extensionsBytes);
+  const servicesBytes = nonNegativeNumber(obj.servicesBytes);
+  const renderersBytes = nonNegativeNumber(obj.renderersBytes);
+  const otherBytes = nonNegativeNumber(obj.otherBytes);
+  if (
+    browserBytes === null ||
+    gpuBytes === null ||
+    extensionsBytes === null ||
+    servicesBytes === null ||
+    renderersBytes === null ||
+    otherBytes === null
+  ) {
+    return undefined;
+  }
+  return {
+    browserBytes,
+    browserCount: Math.round(nonNegativeNumber(obj.browserCount) ?? 0),
+    gpuBytes,
+    gpuCount: Math.round(nonNegativeNumber(obj.gpuCount) ?? 0),
+    extensionsBytes,
+    extensionsCount: Math.round(nonNegativeNumber(obj.extensionsCount) ?? 0),
+    servicesBytes,
+    servicesCount: Math.round(nonNegativeNumber(obj.servicesCount) ?? 0),
+    networkServiceBytes: nonNegativeNumber(obj.networkServiceBytes) ?? 0,
+    storageServiceBytes: nonNegativeNumber(obj.storageServiceBytes) ?? 0,
+    audioServiceBytes: nonNegativeNumber(obj.audioServiceBytes) ?? 0,
+    renderersBytes,
+    renderersCount: Math.round(nonNegativeNumber(obj.renderersCount) ?? 0),
+    otherBytes,
+    otherCount: Math.round(nonNegativeNumber(obj.otherCount) ?? 0),
+  };
 }
 
 function parseRenderers(raw: unknown): Record<string, number> | undefined {
@@ -166,6 +209,7 @@ export async function getMemorySnapshot(config: TabCurbConfig, now = Date.now())
       ) {
         const budgetBytes = computeMemoryBudgetBytes(config, response.systemTotalBytes);
         const renderers = parseRenderers(response.renderers);
+        const breakdown = parseBreakdown(response.breakdown);
         return {
           source: "native_host",
           usedBytes: response.chromeBytes,
@@ -175,6 +219,7 @@ export async function getMemorySnapshot(config: TabCurbConfig, now = Date.now())
           processCount: response.processCount,
           metric: response.metric,
           ...(renderers ? { renderers } : {}),
+          ...(breakdown ? { breakdown } : {}),
           overBudget: response.chromeBytes > budgetBytes,
           checkedAt: now,
         };

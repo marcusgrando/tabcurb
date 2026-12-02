@@ -34,6 +34,91 @@ struct NativeRequest {
     content: Option<String>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MemoryBreakdown {
+    browser_bytes: u64,
+    browser_count: usize,
+    gpu_bytes: u64,
+    gpu_count: usize,
+    extensions_bytes: u64,
+    extensions_count: usize,
+    services_bytes: u64,
+    services_count: usize,
+    network_service_bytes: u64,
+    storage_service_bytes: u64,
+    audio_service_bytes: u64,
+    renderers_bytes: u64,
+    renderers_count: usize,
+    other_bytes: u64,
+    other_count: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UtilityService {
+    Network,
+    Storage,
+    Audio,
+    Other,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessCategory {
+    Browser,
+    Gpu,
+    Extension,
+    Renderer { client_id: Option<u32> },
+    Utility { service: UtilityService },
+    Other,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+impl MemoryBreakdown {
+    fn record(&mut self, category: ProcessCategory, bytes: u64) {
+        match category {
+            ProcessCategory::Browser => {
+                self.browser_bytes = self.browser_bytes.saturating_add(bytes);
+                self.browser_count += 1;
+            }
+            ProcessCategory::Gpu => {
+                self.gpu_bytes = self.gpu_bytes.saturating_add(bytes);
+                self.gpu_count += 1;
+            }
+            ProcessCategory::Extension => {
+                self.extensions_bytes = self.extensions_bytes.saturating_add(bytes);
+                self.extensions_count += 1;
+            }
+            ProcessCategory::Renderer { .. } => {
+                self.renderers_bytes = self.renderers_bytes.saturating_add(bytes);
+                self.renderers_count += 1;
+            }
+            ProcessCategory::Utility { service } => {
+                self.services_bytes = self.services_bytes.saturating_add(bytes);
+                self.services_count += 1;
+                match service {
+                    UtilityService::Network => {
+                        self.network_service_bytes =
+                            self.network_service_bytes.saturating_add(bytes);
+                    }
+                    UtilityService::Storage => {
+                        self.storage_service_bytes =
+                            self.storage_service_bytes.saturating_add(bytes);
+                    }
+                    UtilityService::Audio => {
+                        self.audio_service_bytes = self.audio_service_bytes.saturating_add(bytes);
+                    }
+                    UtilityService::Other => {}
+                }
+            }
+            ProcessCategory::Other => {
+                self.other_bytes = self.other_bytes.saturating_add(bytes);
+                self.other_count += 1;
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct MemoryReport {
     chrome_bytes: u64,
@@ -42,6 +127,7 @@ struct MemoryReport {
     system_available_bytes: u64,
     metric: &'static str,
     renderers: HashMap<u32, u64>,
+    breakdown: MemoryBreakdown,
 }
 
 fn main() {
@@ -95,7 +181,7 @@ fn dispatch_request(req: NativeRequest) -> Result<serde_json::Value, String> {
                 "ok": true,
                 "version": HOST_VERSION,
                 "platform": env::consts::OS,
-                "capabilities": ["chrome_memory", "tab_memory", "folder_sync", "expected_dir", "manage_devices"],
+                "capabilities": ["chrome_memory", "tab_memory", "memory_breakdown", "folder_sync", "expected_dir", "manage_devices"],
                 "syncEnabled": status.enabled,
                 "syncDir": status.sync_dir,
                 "hostname": status.hostname,
@@ -193,6 +279,7 @@ fn memory_report_json(r: &MemoryReport) -> serde_json::Value {
         .iter()
         .map(|(id, &bytes)| (id.to_string(), json!(bytes)))
         .collect();
+    let b = &r.breakdown;
     json!({
         "ok": true,
         "chromeBytes": r.chrome_bytes,
@@ -201,6 +288,23 @@ fn memory_report_json(r: &MemoryReport) -> serde_json::Value {
         "systemAvailableBytes": r.system_available_bytes,
         "metric": r.metric,
         "renderers": renderers,
+        "breakdown": {
+            "browserBytes": b.browser_bytes,
+            "browserCount": b.browser_count,
+            "gpuBytes": b.gpu_bytes,
+            "gpuCount": b.gpu_count,
+            "extensionsBytes": b.extensions_bytes,
+            "extensionsCount": b.extensions_count,
+            "servicesBytes": b.services_bytes,
+            "servicesCount": b.services_count,
+            "networkServiceBytes": b.network_service_bytes,
+            "storageServiceBytes": b.storage_service_bytes,
+            "audioServiceBytes": b.audio_service_bytes,
+            "renderersBytes": b.renderers_bytes,
+            "renderersCount": b.renderers_count,
+            "otherBytes": b.other_bytes,
+            "otherCount": b.other_count,
+        },
     })
 }
 
@@ -303,26 +407,46 @@ fn browser_tree_pids(rows: &[ProcLink], self_pid: u32) -> Result<Vec<u32>, Strin
     Ok(tree)
 }
 
-/// Extracts Chromium's `--renderer-client-id=<N>` from a renderer process's argv.
-/// Only `--type=renderer` processes match, so other helper types are ignored.
+/// Classifies a Chrome process from its command-line arguments.
+/// Extension renderers carry `--extension-process` and are separated from tab renderers
+/// so extension memory is never double-counted with open web tabs.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
-fn parse_renderer_client_id<'a, I>(args: I) -> Option<u32>
+fn classify_process_args<'a, I>(args: I, is_root: bool) -> ProcessCategory
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let mut is_renderer = false;
-    let mut client_id = None;
+    let mut proc_type: Option<&str> = None;
+    let mut is_extension = false;
+    let mut client_id: Option<u32> = None;
+    let mut utility_sub_type: Option<&str> = None;
+
     for arg in args {
-        if arg == "--type=renderer" {
-            is_renderer = true;
+        if let Some(val) = arg.strip_prefix("--type=") {
+            proc_type = Some(val);
+        } else if arg == "--extension-process" {
+            is_extension = true;
         } else if let Some(val) = arg.strip_prefix("--renderer-client-id=") {
             client_id = val.parse::<u32>().ok();
+        } else if let Some(val) = arg.strip_prefix("--utility-sub-type=") {
+            utility_sub_type = Some(val);
         }
     }
-    if is_renderer {
-        client_id
-    } else {
-        None
+
+    match proc_type {
+        Some("renderer") if is_extension => ProcessCategory::Extension,
+        Some("renderer") => ProcessCategory::Renderer { client_id },
+        Some("gpu-process") => ProcessCategory::Gpu,
+        Some("utility") => {
+            let service = match utility_sub_type {
+                Some("network.mojom.NetworkService") => UtilityService::Network,
+                Some("storage.mojom.StorageService") => UtilityService::Storage,
+                Some("audio.mojom.AudioService") => UtilityService::Audio,
+                _ => UtilityService::Other,
+            };
+            ProcessCategory::Utility { service }
+        }
+        None if is_root => ProcessCategory::Browser,
+        _ => ProcessCategory::Other,
     }
 }
 
@@ -330,23 +454,23 @@ where
 /// Chromium's Linux Zygote `SetProcessTitleFromCommandLine()` layout where all flags are
 /// space-joined inside `argv[0]` followed by a trailing NUL.
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_cmdline_renderer_id(bytes: &[u8]) -> Option<u32> {
+fn parse_linux_cmdline_process(bytes: &[u8], is_root: bool) -> ProcessCategory {
     let nul_parts: Vec<&str> = bytes
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .filter_map(|s| std::str::from_utf8(s).ok())
         .collect();
     if nul_parts.len() == 1 {
-        parse_renderer_client_id(nul_parts[0].split_ascii_whitespace())
+        classify_process_args(nul_parts[0].split_ascii_whitespace(), is_root)
     } else {
-        parse_renderer_client_id(nul_parts)
+        classify_process_args(nul_parts, is_root)
     }
 }
 
 /// Parses XNU `KERN_PROCARGS2` (`[argc: i32][exec_path\0+][argv[0..argc]\0][envp...]`),
 /// stopping after `argc` arguments so environment variables are never inspected.
 #[cfg(any(target_os = "macos", test))]
-fn parse_macos_procargs2_renderer_id(bytes: &[u8]) -> Option<u32> {
+fn parse_macos_procargs2_process(bytes: &[u8], is_root: bool) -> Option<ProcessCategory> {
     if bytes.len() < 4 {
         return None;
     }
@@ -378,11 +502,11 @@ fn parse_macos_procargs2_renderer_id(bytes: &[u8]) -> Option<u32> {
             i += 1;
         }
     }
-    parse_renderer_client_id(args)
+    Some(classify_process_args(args, is_root))
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn parse_windows_cmdline_renderer_id(cmdline: &str) -> Option<u32> {
+fn parse_windows_cmdline_process(cmdline: &str, is_root: bool) -> ProcessCategory {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -413,13 +537,16 @@ fn parse_windows_cmdline_renderer_id(cmdline: &str) -> Option<u32> {
     if has_token {
         args.push(current);
     }
-    parse_renderer_client_id(args.iter().map(String::as_str))
+    classify_process_args(args.iter().map(String::as_str), is_root)
 }
 
 #[cfg(target_os = "linux")]
-fn read_renderer_client_id(proc_dir: &Path) -> Option<u32> {
-    let bytes = fs::read(proc_dir.join("cmdline")).ok()?;
-    parse_linux_cmdline_renderer_id(&bytes)
+fn read_linux_process_category(proc_dir: &Path, is_root: bool) -> ProcessCategory {
+    match fs::read(proc_dir.join("cmdline")) {
+        Ok(bytes) if !bytes.is_empty() => parse_linux_cmdline_process(&bytes, is_root),
+        _ if is_root => ProcessCategory::Browser,
+        _ => ProcessCategory::Other,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -433,9 +560,11 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
     let mut process_count: usize = 0;
     let mut used_pss = false;
     let mut renderers: HashMap<u32, u64> = HashMap::new();
+    let mut breakdown = MemoryBreakdown::default();
     let page_size = 4096u64;
 
-    for pid in pids {
+    for (idx, pid) in pids.into_iter().enumerate() {
+        let is_root = idx == 0;
         let proc_dir = Path::new("/proc").join(pid.to_string());
         let mem_bytes = if let Some(pss) = read_pss_bytes(&proc_dir) {
             used_pss = true;
@@ -446,7 +575,12 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
         if let Some(bytes) = mem_bytes {
             chrome_bytes = chrome_bytes.saturating_add(bytes);
             process_count += 1;
-            if let Some(client_id) = read_renderer_client_id(&proc_dir) {
+            let category = read_linux_process_category(&proc_dir, is_root);
+            breakdown.record(category, bytes);
+            if let ProcessCategory::Renderer {
+                client_id: Some(client_id),
+            } = category
+            {
                 renderers
                     .entry(client_id)
                     .and_modify(|v| *v = v.saturating_add(bytes))
@@ -462,6 +596,7 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
         system_available_bytes,
         metric: if used_pss { "pss" } else { "rss" },
         renderers,
+        breakdown,
     })
 }
 
@@ -508,13 +643,24 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
     let mut chrome_bytes: u64 = 0;
     let mut process_count: usize = 0;
     let mut renderers: HashMap<u32, u64> = HashMap::new();
-    for pid in pids {
+    let mut breakdown = MemoryBreakdown::default();
+    for (idx, pid) in pids.into_iter().enumerate() {
+        let is_root = idx == 0;
         // phys_footprint matches Activity Monitor (it includes compressed RAM and GPU/IOKit
         // allocations) and is often 2-3x the uncompressed RSS. A process that exited is skipped.
         if let Some(footprint) = macos::phys_footprint(pid) {
             chrome_bytes = chrome_bytes.saturating_add(footprint);
             process_count += 1;
-            if let Some(client_id) = macos::renderer_client_id(pid) {
+            let category = macos::process_category(pid, is_root).unwrap_or(if is_root {
+                ProcessCategory::Browser
+            } else {
+                ProcessCategory::Other
+            });
+            breakdown.record(category, footprint);
+            if let ProcessCategory::Renderer {
+                client_id: Some(client_id),
+            } = category
+            {
                 renderers
                     .entry(client_id)
                     .and_modify(|v| *v = v.saturating_add(footprint))
@@ -530,6 +676,7 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
         system_available_bytes,
         metric: "phys_footprint",
         renderers,
+        breakdown,
     })
 }
 
@@ -772,7 +919,7 @@ mod macos {
         }
     }
 
-    pub fn renderer_client_id(pid: u32) -> Option<u32> {
+    pub fn process_category(pid: u32, is_root: bool) -> Option<super::ProcessCategory> {
         let pid = c_int::try_from(pid).ok()?;
         let mut mib: [c_int; 3] = [CTL_KERN, KERN_PROCARGS2, pid];
         let mut size: usize = 0;
@@ -792,7 +939,7 @@ mod macos {
             return None;
         }
         buf.truncate(len);
-        super::parse_macos_procargs2_renderer_id(&buf)
+        super::parse_macos_procargs2_process(&buf, is_root)
     }
 }
 
@@ -890,7 +1037,10 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
         ) -> i32;
     }
 
-    unsafe fn windows_renderer_client_id(proc_handle: *mut c_void) -> Option<u32> {
+    unsafe fn windows_process_category(
+        proc_handle: *mut c_void,
+        is_root: bool,
+    ) -> Option<ProcessCategory> {
         let mut words = vec![0usize; 512]; // 4 KiB on 64-bit, pointer-aligned for UnicodeString.
         let mut ret_len: u32 = 0;
         let mut status = NtQueryInformationProcess(
@@ -935,7 +1085,7 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
         }
         let slice = std::slice::from_raw_parts(us.buffer, byte_len / 2);
         let cmdline = String::from_utf16_lossy(slice);
-        parse_windows_cmdline_renderer_id(&cmdline)
+        Some(parse_windows_cmdline_process(&cmdline, is_root))
     }
 
     unsafe {
@@ -978,7 +1128,9 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
         let mut chrome_bytes: u64 = 0;
         let mut process_count: usize = 0;
         let mut renderers: HashMap<u32, u64> = HashMap::new();
-        for pid in pids {
+        let mut breakdown = MemoryBreakdown::default();
+        for (idx, pid) in pids.into_iter().enumerate() {
+            let is_root = idx == 0;
             // A process that exited or that we may not open is skipped.
             let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if proc_handle.is_null() {
@@ -987,14 +1139,24 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
             let mut counters: ProcessMemoryCountersEx = zeroed();
             counters.cb = size_of::<ProcessMemoryCountersEx>() as u32;
             if K32GetProcessMemoryInfo(proc_handle, &mut counters, counters.cb) != 0 {
-                chrome_bytes = chrome_bytes.saturating_add(counters.working_set_size as u64);
+                let ws_bytes = counters.working_set_size as u64;
+                chrome_bytes = chrome_bytes.saturating_add(ws_bytes);
                 process_count += 1;
-                if let Some(client_id) = windows_renderer_client_id(proc_handle) {
+                let category = windows_process_category(proc_handle, is_root).unwrap_or(if is_root {
+                    ProcessCategory::Browser
+                } else {
+                    ProcessCategory::Other
+                });
+                breakdown.record(category, ws_bytes);
+                if let ProcessCategory::Renderer {
+                    client_id: Some(client_id),
+                } = category
+                {
                     // Use PrivateUsage per renderer so shared chrome.dll pages do not inflate every tab.
                     let renderer_bytes = if counters.private_usage > 0 {
                         counters.private_usage as u64
                     } else {
-                        counters.working_set_size as u64
+                        ws_bytes
                     };
                     renderers
                         .entry(client_id)
@@ -1012,6 +1174,7 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
             system_available_bytes: mem_status.ull_avail_phys,
             metric: "rss",
             renderers,
+            breakdown,
         })
     }
 }
@@ -1103,22 +1266,57 @@ mod tests {
         assert!(resp.contains(r#""ok":true"#));
         assert!(resp.contains(HOST_VERSION));
         assert!(resp.contains(r#""tab_memory""#));
+        assert!(resp.contains(r#""memory_breakdown""#));
     }
 
     #[test]
-    fn parses_linux_cmdline_renderer_client_id() {
+    fn parses_linux_cmdline_process_categories() {
+        let browser = b"/opt/google/chrome/chrome\0--profile-directory=Default\0";
+        assert_eq!(parse_linux_cmdline_process(browser, true), ProcessCategory::Browser);
+        assert_eq!(parse_linux_cmdline_process(browser, false), ProcessCategory::Other);
+
         let renderer = b"/opt/google/chrome/chrome\0--type=renderer\0--renderer-client-id=42\0--lang=en-US\0";
-        assert_eq!(parse_linux_cmdline_renderer_id(renderer), Some(42));
+        assert_eq!(
+            parse_linux_cmdline_process(renderer, false),
+            ProcessCategory::Renderer { client_id: Some(42) }
+        );
+
+        let extension = b"/opt/google/chrome/chrome\0--type=renderer\0--extension-process\0--renderer-client-id=7\0";
+        assert_eq!(parse_linux_cmdline_process(extension, false), ProcessCategory::Extension);
 
         // Chromium's Linux Zygote overwrites argv[0] with space-joined flags and one trailing NUL.
         let zygote_renderer = b"/opt/google/chrome/chrome --type=renderer --user-data-dir=/home/u/My Profile --renderer-client-id=19 --lang=en-US\0";
-        assert_eq!(parse_linux_cmdline_renderer_id(zygote_renderer), Some(19));
+        assert_eq!(
+            parse_linux_cmdline_process(zygote_renderer, false),
+            ProcessCategory::Renderer { client_id: Some(19) }
+        );
 
         let gpu = b"/opt/google/chrome/chrome --type=gpu-process --renderer-client-id=42\0";
-        assert_eq!(parse_linux_cmdline_renderer_id(gpu), None);
+        assert_eq!(parse_linux_cmdline_process(gpu, false), ProcessCategory::Gpu);
+
+        let net_service = b"/opt/google/chrome/chrome\0--type=utility\0--utility-sub-type=network.mojom.NetworkService\0";
+        assert_eq!(
+            parse_linux_cmdline_process(net_service, false),
+            ProcessCategory::Utility { service: UtilityService::Network }
+        );
+
+        let storage_service = b"/opt/google/chrome/chrome\0--type=utility\0--utility-sub-type=storage.mojom.StorageService\0";
+        assert_eq!(
+            parse_linux_cmdline_process(storage_service, false),
+            ProcessCategory::Utility { service: UtilityService::Storage }
+        );
+
+        let audio_service = b"/opt/google/chrome/chrome\0--type=utility\0--utility-sub-type=audio.mojom.AudioService\0";
+        assert_eq!(
+            parse_linux_cmdline_process(audio_service, false),
+            ProcessCategory::Utility { service: UtilityService::Audio }
+        );
 
         let invalid = b"/opt/google/chrome/chrome\0--type=renderer\0--renderer-client-id=abc\0";
-        assert_eq!(parse_linux_cmdline_renderer_id(invalid), None);
+        assert_eq!(
+            parse_linux_cmdline_process(invalid, false),
+            ProcessCategory::Renderer { client_id: None }
+        );
     }
 
     #[test]
@@ -1127,44 +1325,84 @@ mod tests {
         buf.extend_from_slice(&3i32.to_ne_bytes()); // argc = 3
         buf.extend_from_slice(b"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (Renderer)\0\0\0");
         buf.extend_from_slice(b"Google Chrome Helper (Renderer)\0--type=renderer\0--renderer-client-id=17\0");
-        buf.extend_from_slice(b"FAKE_ENV=1\0--renderer-client-id=999\0");
-        assert_eq!(parse_macos_procargs2_renderer_id(&buf), Some(17));
+        buf.extend_from_slice(b"FAKE_ENV=1\0--extension-process\0--renderer-client-id=999\0");
+        assert_eq!(
+            parse_macos_procargs2_process(&buf, false),
+            Some(ProcessCategory::Renderer { client_id: Some(17) })
+        );
 
-        // Decoy flags in envp must never match a non-renderer process.
+        // Decoy flags in envp must never reclassify a utility process as a renderer or extension.
         let mut decoy = Vec::new();
         decoy.extend_from_slice(&2i32.to_ne_bytes()); // argc = 2
         decoy.extend_from_slice(b"/usr/bin/chrome\0\0");
         decoy.extend_from_slice(b"chrome\0--type=utility\0");
-        decoy.extend_from_slice(b"--type=renderer\0--renderer-client-id=88\0");
-        assert_eq!(parse_macos_procargs2_renderer_id(&decoy), None);
+        decoy.extend_from_slice(b"--type=renderer\0--extension-process\0--renderer-client-id=88\0");
+        assert_eq!(
+            parse_macos_procargs2_process(&decoy, false),
+            Some(ProcessCategory::Utility { service: UtilityService::Other })
+        );
     }
 
     #[test]
-    fn parses_windows_cmdline_renderer_client_id() {
+    fn parses_windows_cmdline_process_categories() {
         let cmd = r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --type=renderer --renderer-client-id=91 --lang=en-US"#;
-        assert_eq!(parse_windows_cmdline_renderer_id(cmd), Some(91));
+        assert_eq!(
+            parse_windows_cmdline_process(cmd, false),
+            ProcessCategory::Renderer { client_id: Some(91) }
+        );
+
+        let ext = r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --type=renderer --extension-process --renderer-client-id=5"#;
+        assert_eq!(parse_windows_cmdline_process(ext, false), ProcessCategory::Extension);
 
         let quoted_decoy = r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --flag="--type=renderer --renderer-client-id=91""#;
-        assert_eq!(parse_windows_cmdline_renderer_id(quoted_decoy), None);
+        assert_eq!(parse_windows_cmdline_process(quoted_decoy, false), ProcessCategory::Other);
 
         let browser = r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default"#;
-        assert_eq!(parse_windows_cmdline_renderer_id(browser), None);
+        assert_eq!(parse_windows_cmdline_process(browser, true), ProcessCategory::Browser);
     }
 
     #[test]
-    fn memory_report_json_includes_renderers_map() {
+    fn memory_report_json_includes_renderers_and_breakdown() {
         let mut renderers = HashMap::new();
         renderers.insert(9, 292_552_704);
+        let mut breakdown = MemoryBreakdown::default();
+        breakdown.record(ProcessCategory::Browser, 200_000_000);
+        breakdown.record(ProcessCategory::Gpu, 150_000_000);
+        breakdown.record(ProcessCategory::Extension, 120_000_000);
+        breakdown.record(ProcessCategory::Extension, 80_000_000);
+        breakdown.record(
+            ProcessCategory::Utility { service: UtilityService::Network },
+            90_000_000,
+        );
+        breakdown.record(
+            ProcessCategory::Utility { service: UtilityService::Audio },
+            30_000_000,
+        );
+        breakdown.record(ProcessCategory::Renderer { client_id: Some(9) }, 292_552_704);
+        breakdown.record(ProcessCategory::Other, 37_447_296);
+
         let report = MemoryReport {
             chrome_bytes: 1_000_000_000,
-            process_count: 10,
+            process_count: 8,
             system_total_bytes: 16_000_000_000,
             system_available_bytes: 8_000_000_000,
             metric: "pss",
             renderers,
+            breakdown,
         };
         let encoded = memory_report_json(&report);
         assert_eq!(encoded["renderers"]["9"], json!(292_552_704));
+        assert_eq!(encoded["breakdown"]["browserBytes"], json!(200_000_000));
+        assert_eq!(encoded["breakdown"]["gpuBytes"], json!(150_000_000));
+        assert_eq!(encoded["breakdown"]["extensionsBytes"], json!(200_000_000));
+        assert_eq!(encoded["breakdown"]["extensionsCount"], json!(2));
+        assert_eq!(encoded["breakdown"]["servicesBytes"], json!(120_000_000));
+        assert_eq!(encoded["breakdown"]["servicesCount"], json!(2));
+        assert_eq!(encoded["breakdown"]["networkServiceBytes"], json!(90_000_000));
+        assert_eq!(encoded["breakdown"]["audioServiceBytes"], json!(30_000_000));
+        assert_eq!(encoded["breakdown"]["renderersBytes"], json!(292_552_704));
+        assert_eq!(encoded["breakdown"]["renderersCount"], json!(1));
+        assert_eq!(encoded["breakdown"]["otherBytes"], json!(37_447_296));
     }
 
     fn row(pid: u32, ppid: u32) -> ProcLink {

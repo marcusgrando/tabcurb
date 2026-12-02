@@ -1080,3 +1080,76 @@ test("startupSweep disabled skips both initial and post-startup tab discarding",
     restore();
   }
 });
+
+test("get_status returns resolved Chrome memory breakdown from Local Companion", async () => {
+  const { listeners, tabs, localData, trustedSender, restore } = await worker();
+  const MiB = 1024 ** 2;
+  const message = (body: unknown) => new Promise(resolve => listeners.message!(body, trustedSender, resolve));
+  try {
+    localData["tabCurb.folderSyncOptedIn"] = false;
+    tabs[0]!.active = true;
+    tabs[2]!.discarded = true;
+    Object.assign(chrome, {
+      permissions: { contains: async (p: { permissions?: string[] }) => Boolean(p.permissions?.includes("nativeMessaging")) },
+      webNavigation: {
+        getAllFrames: async ({ tabId }: { tabId: number }) => {
+          if (tabId === 1) return [{ frameId: 0, processId: 10, documentLifecycle: "active" }];
+          if (tabId === 2) return [{ frameId: 0, processId: 11, documentLifecycle: "active" }];
+          return [];
+        },
+      },
+    });
+    Object.assign(chrome.runtime, {
+      sendNativeMessage: async () => ({
+        ok: true,
+        chromeBytes: 2000 * MiB,
+        processCount: 12,
+        systemTotalBytes: 16 * 1024 ** 3,
+        systemAvailableBytes: 8 * 1024 ** 3,
+        metric: "phys_footprint",
+        renderers: { "10": 350 * MiB, "11": 250 * MiB, "12": 100 * MiB },
+        breakdown: {
+          browserBytes: 400 * MiB,
+          browserCount: 1,
+          gpuBytes: 300 * MiB,
+          gpuCount: 1,
+          extensionsBytes: 450 * MiB,
+          extensionsCount: 5,
+          servicesBytes: 150 * MiB,
+          servicesCount: 3,
+          networkServiceBytes: 80 * MiB,
+          storageServiceBytes: 40 * MiB,
+          audioServiceBytes: 30 * MiB,
+          renderersBytes: 700 * MiB,
+          renderersCount: 3,
+          otherBytes: 0,
+          otherCount: 0,
+        },
+      }),
+    });
+    Object.assign(chrome.tabs, {
+      query: async () => tabs,
+      get: async (id: number) => tabs[id - 1],
+    });
+
+    const status = (await message({ type: "get_status" })) as { memoryBreakdown: Record<string, number> | null };
+    expect(status.memoryBreakdown).toEqual({
+      tabsBytes: 600 * MiB,
+      tabsCount: 2,
+      extensionsBytes: 450 * MiB,
+      extensionsCount: 5,
+      browserBytes: 400 * MiB,
+      browserCount: 1,
+      gpuBytes: 300 * MiB,
+      gpuCount: 1,
+      servicesBytes: 150 * MiB,
+      servicesCount: 3,
+      networkServiceBytes: 80 * MiB,
+      storageServiceBytes: 40 * MiB,
+      audioServiceBytes: 30 * MiB,
+      otherBytes: 100 * MiB,
+    });
+  } finally {
+    restore();
+  }
+});

@@ -84,6 +84,41 @@ export interface TabWeightSample {
 export type MemorySource = "native_host" | "system_memory";
 export type MemoryPressure = "normal" | "moderate" | "critical";
 
+export interface RawChromeMemoryBreakdown {
+  browserBytes: number;
+  browserCount: number;
+  gpuBytes: number;
+  gpuCount: number;
+  extensionsBytes: number;
+  extensionsCount: number;
+  servicesBytes: number;
+  servicesCount: number;
+  networkServiceBytes: number;
+  storageServiceBytes: number;
+  audioServiceBytes: number;
+  renderersBytes: number;
+  renderersCount: number;
+  otherBytes: number;
+  otherCount: number;
+}
+
+export interface ChromeMemoryBreakdown {
+  tabsBytes: number;
+  tabsCount: number;
+  extensionsBytes: number;
+  extensionsCount: number;
+  browserBytes: number;
+  browserCount: number;
+  gpuBytes: number;
+  gpuCount: number;
+  servicesBytes: number;
+  servicesCount: number;
+  networkServiceBytes: number;
+  storageServiceBytes: number;
+  audioServiceBytes: number;
+  otherBytes: number;
+}
+
 export interface MemorySnapshot {
   source: MemorySource;
   /** Measured Chrome RAM (native_host) or OS used RAM (system_memory). */
@@ -95,6 +130,8 @@ export interface MemorySnapshot {
   metric?: string;
   /** Per-renderer OS memory in bytes keyed by Chromium --renderer-client-id (matches webNavigation frame.processId). */
   renderers?: Record<string, number>;
+  /** Process-category OS memory breakdown reported by the Local Companion. */
+  breakdown?: RawChromeMemoryBreakdown;
   overBudget: boolean;
   /**
    * Set only for system_memory. Without the Local Companion, eviction follows
@@ -248,6 +285,7 @@ export interface DeviceIdentity {
 export interface StatusPayload {
   config: TabCurbConfig;
   memory: MemorySnapshot | null;
+  memoryBreakdown?: ChromeMemoryBreakdown | null;
   online: boolean;
   loadedCount: number;
   discardedCount: number;

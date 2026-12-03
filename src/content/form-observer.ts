@@ -5,6 +5,27 @@ interface FormObserverHandle {
 
 const OBSERVER_KEY = Symbol.for("tabCurb.formObserver");
 const formElementsGetter = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements")?.get;
+const formCheckValidity = HTMLFormElement.prototype.checkValidity;
+const nodeIsConnectedGetter = Object.getOwnPropertyDescriptor(Node.prototype, "isConnected")?.get;
+const nodeTextContentGetter = Object.getOwnPropertyDescriptor(Node.prototype, "textContent")?.get;
+const nodeContains = Node.prototype.contains;
+const elementQuerySelector = Element.prototype.querySelector;
+const elementQuerySelectorAll = Element.prototype.querySelectorAll;
+const elementMatches = Element.prototype.matches;
+const elementClosest = Element.prototype.closest;
+const elementTagNameGetter = Object.getOwnPropertyDescriptor(Element.prototype, "tagName")?.get;
+const elementGetAttribute = Element.prototype.getAttribute;
+
+const INACTIVE_CONTEXT = '[inert], [aria-hidden="true"], [aria-readonly="true"]';
+const EXCLUDED_CONTEXT = `${INACTIVE_CONTEXT}, header, nav, search, [role="toolbar"], [role="search"], [role="navigation"], [role="menubar"], [role="searchbox"], [role="combobox"]`;
+const EXCLUDED_CONTROL = '[inputmode="search" i], [enterkeyhint="search" i], [aria-autocomplete]:not([aria-autocomplete="none" i])';
+const PLACEHOLDER_SELECTOR = '[aria-hidden="true"], [data-slate-placeholder]';
+const MEDIA_SELECTOR = "img, video, audio, iframe, object, embed, canvas, hr, table";
+const ZERO_WIDTH_RE = /[\u200B-\u200D\u2060\uFEFF]/g;
+
+function isConnected(node: Node): boolean {
+  return nodeIsConnectedGetter ? Boolean(nodeIsConnectedGetter.call(node)) : node.isConnected;
+}
 
 function getObserverHandle(): FormObserverHandle | undefined {
   return (globalThis as Record<symbol, FormObserverHandle | undefined>)[OBSERVER_KEY];
@@ -27,7 +48,6 @@ function installObserver() {
   const originals = new WeakMap<HTMLElement, string | undefined>();
   // Edited fields are compared with their originals when the flag is read, never on the keystroke path.
   const edited = new Set<HTMLElement>();
-  let removedEdit = false;
   let active = false;
   let authorizing = false;
 
@@ -81,9 +101,27 @@ function installObserver() {
   }
 
   function eligible(el: HTMLElement): boolean {
-    const excluded = "[inert], [aria-hidden=true], [aria-readonly=true], header, nav, [role=toolbar], [role=search], [role=navigation], [role=menubar], [role=searchbox], [role=combobox]";
-    if (el.closest(excluded) || el.matches(":disabled") || !el.offsetWidth || !el.offsetHeight) return false;
+    if (
+      elementClosest.call(el, EXCLUDED_CONTEXT) ||
+      elementMatches.call(el, EXCLUDED_CONTROL) ||
+      elementMatches.call(el, ":disabled") ||
+      !el.offsetWidth ||
+      !el.offsetHeight
+    ) {
+      return false;
+    }
     return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  }
+
+  function isInactive(el: HTMLElement): boolean {
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      if (el.disabled || el.readOnly) return true;
+    } else if (el instanceof HTMLSelectElement) {
+      if (el.disabled) return true;
+    } else if (!el.isContentEditable) {
+      return true;
+    }
+    return Boolean(elementClosest.call(el, INACTIVE_CONTEXT) || elementMatches.call(el, ":disabled"));
   }
 
   // Only a local fingerprint survives the event. Long edits usually differ in length alone.
@@ -95,6 +133,47 @@ function installObserver() {
     return prefix + hash;
   }
 
+  const EMPTY_FINGERPRINT = fingerprint("");
+
+  function visibleEditableText(el: HTMLElement): string {
+    if (!elementQuerySelector.call(el, PLACEHOLDER_SELECTOR)) {
+      return (nodeTextContentGetter ? nodeTextContentGetter.call(el) : el.textContent) ?? "";
+    }
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node instanceof Element) {
+          return elementMatches.call(node, PLACEHOLDER_SELECTOR)
+            ? NodeFilter.FILTER_REJECT
+            : NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let text = "";
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.nodeValue) text += node.nodeValue;
+    }
+    return text;
+  }
+
+  // Rich editors (ProseMirror, TipTap, Lexical, Slate) vary empty markup, placeholder attributes,
+  // and trailing breaks across states, so compare semantic text and embedded media instead of raw innerHTML.
+  function editableSignature(el: HTMLElement, original?: string): string {
+    const text = visibleEditableText(el)
+      .replace(ZERO_WIDTH_RE, "")
+      .replace(/\u00A0/g, " ")
+      .replace(/\r\n?/g, "\n")
+      .trim();
+    const mediaNodes = elementQuerySelectorAll.call(el, MEDIA_SELECTOR);
+    if (mediaNodes.length === 0) return fingerprint(text, original);
+    const media = Array.from(mediaNodes, node => {
+      const tag = elementTagNameGetter ? elementTagNameGetter.call(node) : node.tagName;
+      const src = elementGetAttribute.call(node, "src") ?? "";
+      return src ? `${tag}:${src}` : tag;
+    }).join(",");
+    return fingerprint(`${text}\0${media}`, original);
+  }
+
   function signature(el: HTMLElement, original?: string): string | undefined {
     if (el instanceof HTMLSelectElement) return Array.from(el.selectedOptions, option => option.index).join(",");
     if (el instanceof HTMLInputElement) {
@@ -103,10 +182,7 @@ function installObserver() {
       return fingerprint(el.value, original);
     }
     if (el instanceof HTMLTextAreaElement) return fingerprint(el.value, original);
-    if (el.querySelector("input, textarea, select")) return;
-    // Chromium leaves a placeholder line break after deleting the last character.
-    if (el.childNodes.length === 1 && el.firstChild instanceof HTMLBRElement) return fingerprint("", original);
-    return fingerprint(el.innerHTML, original);
+    return editableSignature(el, original);
   }
 
   function controls(el: HTMLElement): HTMLElement[] {
@@ -132,22 +208,94 @@ function installObserver() {
   function changed(event: Event) {
     const el = control(event);
     if (!el || edited.has(el) || !eligible(el)) return;
+    void authorize();
     for (const field of controls(el)) edited.add(field);
   }
 
-  // Reverting a field, by the user or by the app after sending, clears it.
-  // A removed edited field keeps the document protected because the app can keep the draft while rebuilding its UI.
-  function hasPendingEdits(): boolean {
-    for (const el of edited) {
-      const original = originals.get(el);
-      if (!el.isConnected) {
-        removedEdit = true;
-        edited.delete(el);
-      } else if (original !== undefined && signature(el, original) === original) {
-        edited.delete(el);
+  function formFields(form: HTMLFormElement): HTMLElement[] {
+    const fields: HTMLElement[] = [];
+    const seen = new Set<HTMLElement>();
+    const elements = formElementsGetter ? formElementsGetter.call(form) : form.elements;
+    if (elements instanceof HTMLFormControlsCollection) {
+      for (const item of Array.from(elements)) {
+        if (item instanceof HTMLElement && !seen.has(item)) {
+          seen.add(item);
+          fields.push(item);
+        }
       }
     }
-    return removedEdit || edited.size > 0;
+    for (const el of edited) {
+      if (!seen.has(el) && nodeContains.call(form, el)) {
+        seen.add(el);
+        fields.push(el);
+      }
+    }
+    return fields;
+  }
+
+  function submitted(event: Event) {
+    if (!hasRuntime()) {
+      stop();
+      return;
+    }
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    // Defer one tick so SPA submit handlers can apply validation state (e.g. aria-invalid)
+    // or clear/unmount fields before we re-baseline.
+    setTimeout(() => {
+      if (controller.signal.aborted || !isConnected(form)) return;
+      let nativelyValid = true;
+      try {
+        nativelyValid = formCheckValidity ? formCheckValidity.call(form) : form.checkValidity();
+      } catch {
+        nativelyValid = true;
+      }
+      if (!nativelyValid) return;
+      const fields = formFields(form);
+      if (
+        elementQuerySelector.call(form, ':invalid, [aria-invalid="true"]') ||
+        fields.some(field => elementGetAttribute.call(field, "aria-invalid") === "true")
+      ) {
+        return;
+      }
+      for (const field of fields) {
+        if (!edited.has(field)) continue;
+        edited.delete(field);
+        if (isConnected(field)) originals.set(field, signature(field));
+      }
+    }, 0);
+  }
+
+  function isCleanWithoutBaseline(el: HTMLElement, current: string | undefined): boolean {
+    if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
+      return el.checked === el.defaultChecked;
+    }
+    return current === EMPTY_FINGERPRINT;
+  }
+
+  // Only connected, interactive fields that still differ from their pre-edit baseline protect the tab.
+  // SPAs routinely unmount edited controls on send, save, cancel, or route change.
+  function hasPendingEdits(): boolean {
+    let dirty = false;
+    for (const el of edited) {
+      if (!isConnected(el)) {
+        edited.delete(el);
+        continue;
+      }
+      const original = originals.get(el);
+      const current = signature(el, original);
+      if (original !== undefined) {
+        if (current === original) {
+          edited.delete(el);
+          continue;
+        }
+      } else if (isCleanWithoutBaseline(el, current)) {
+        edited.delete(el);
+        continue;
+      }
+      if (!isInactive(el)) dirty = true;
+    }
+    return dirty;
   }
 
   // Frames ask the worker only after their first eligible interaction, so loading a page sends no messages.
@@ -175,6 +323,7 @@ function installObserver() {
   const capture = { capture: true, signal: controller.signal };
   for (const name of ["focusin", "pointerdown", "beforeinput"]) window.addEventListener(name, remember, capture);
   window.addEventListener("input", changed, capture);
+  window.addEventListener("submit", submitted, capture);
   // A document restored from the back/forward cache asks again on its next interaction.
   window.addEventListener("pagehide", () => { active = false; }, capture);
 }

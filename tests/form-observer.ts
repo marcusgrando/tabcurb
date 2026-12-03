@@ -41,21 +41,61 @@ try {
   const chat = "https://chat.example.test/";
   await context.route(url, route => route.fulfill({ contentType: "text/html", body: `
     <input id="title"><input id="helper" style="width:0;height:0;padding:0;border:0">
-    <form role="search"><input id="search"></form><input type="password"><input type="date"><input type="checkbox">
+    <form role="search"><input id="search"></form>
+    <search><input id="landmark-search"></search>
+    <input id="inputmode-search" inputmode="search">
+    <input id="enterkey-search" enterkeyhint="search">
+    <input id="autocomplete-filter" aria-autocomplete="list">
+    <input type="password"><input type="date"><input type="checkbox">
     <form id="draft"><button type="reset">Reset</button></form><input form="draft" type="checkbox" id="confirm">
     <input form="draft" type="radio" name="group" id="a" checked>
     <input form="draft" type="radio" name="group" id="b">
     <select form="draft" size="2"><option selected>A</option><option>B</option></select>
+    <form id="ajax-form">
+      <input id="ajax-title" value="Saved v1">
+      <div id="ajax-note" contenteditable="true"></div>
+      <button id="ajax-save" type="submit">Save</button>
+    </form>
+    <div id="modal"><input id="modal-input"></div>
     <iframe src="${child}"></iframe>
-    <script>document.querySelector("#title").value = "Existing plan";</script>` }));
+    <script>
+      document.querySelector("#title").value = "Existing plan";
+      window.rejectNextSubmit = false;
+      document.querySelector("#ajax-form").addEventListener("submit", e => {
+        e.preventDefault();
+        const input = document.querySelector("#ajax-title");
+        if (window.rejectNextSubmit) {
+          input.setAttribute("aria-invalid", "true");
+        } else {
+          input.removeAttribute("aria-invalid");
+        }
+      });
+    </script>` }));
   await context.route(child, route => route.fulfill({ contentType: "text/html", body: '<div contenteditable>Note</div>' }));
-  // Chat composers clear themselves by script after sending.
-  await context.route(chat, route => route.fulfill({ contentType: "text/html", body: `
-    <textarea id="message"></textarea><div id="composer" contenteditable></div>
+  // Chat composers clear themselves by script (ProseMirror/TipTap/Slate markup) or unmount on SPA route swap.
+  await context.route(chat, route => route.fulfill({ contentType: "text/html; charset=utf-8", body: `
+    <textarea id="message"></textarea>
+    <div id="composer" contenteditable="true"><p data-placeholder="How can I help you today?" class="is-empty is-editor-empty"><br class="ProseMirror-trailingBreak"></p></div>
+    <div id="slate" contenteditable="true" style="min-height:20px"><span contenteditable="false" data-slate-placeholder="true" style="pointer-events:none">Write a reply...</span><span id="slate-text">\u200B</span></div>
+    <div id="task-editor" contenteditable="true"><input type="checkbox"><p>Initial</p></div>
     <script>
       window.send = () => {
         document.querySelector("#message").value = "";
-        document.querySelector("#composer").replaceChildren();
+        document.querySelector("#composer").innerHTML =
+          '<p data-placeholder="Reply to Claude..." class="is-empty is-editor-empty"><br class="ProseMirror-trailingBreak"></p>';
+      };
+      window.clearSlate = () => {
+        document.querySelector("#slate").innerHTML =
+          '<span contenteditable="false" data-slate-placeholder="true">New reply...</span><span id="slate-text">\uFEFF</span>';
+      };
+      window.sendAndNavigate = () => {
+        history.pushState({}, "", "/chat/abc-123");
+        document.querySelector("#composer").remove();
+        const next = document.createElement("div");
+        next.id = "composer";
+        next.contentEditable = "true";
+        next.innerHTML = '<p data-placeholder="Reply to Claude..." class="is-empty is-editor-empty"><br class="ProseMirror-trailingBreak"></p>';
+        document.body.append(next);
       };
     </script>` }));
   const page = await context.newPage();
@@ -120,9 +160,13 @@ try {
   await page.locator("[type=password]").fill("ignored");
   await page.locator("#helper").press("x");
   await page.locator("#search").press("x");
+  await page.locator("#landmark-search").press("x");
+  await page.locator("#inputmode-search").press("x");
+  await page.locator("#enterkey-search").press("x");
+  await page.locator("#autocomplete-filter").press("x");
   await page.locator("[type=date]").fill("2026-11-22");
   await page.locator("[type=checkbox]").first().check();
-  await expectDirty(false, "synthetic input, password and standalone filters");
+  await expectDirty(false, "synthetic input, password, search/filter controls and standalone toggles");
   await Bun.sleep(200);
   await waitForObserver("idle");
   await title.press("End");
@@ -130,8 +174,10 @@ try {
   await title.press("x");
   await expectDirty(true, "first real edit after a cached clean sample");
   await options.bringToFront();
-  const { id } = await status();
-  assert.deepEqual(await options.evaluate(tabId => chrome.runtime.sendMessage({ type: "discard_tab", tabId }), id), { ok: false });
+  const dirtyTab = await status();
+  const { id } = dirtyTab;
+  assert.equal(dirtyTab.protectedReason, "Form", "dirty tab reports Form protection");
+  assert.equal(dirtyTab.canSleep, true, "dirty Form tab still exposes manual Sleep");
   await page.bringToFront();
   await title.press("ControlOrMeta+z");
   await expectDirty(false, "undo restored the pre-edit value");
@@ -164,26 +210,112 @@ try {
   await editor.fill("");
   await editor.fill("Note");
   await expectDirty(false, "rich text restored after replacing its contents");
-  await title.press("End");
-  await title.press("x");
-  await title.evaluate(el => el.replaceWith(el.cloneNode(true)));
-  await expectDirty(true, "redrawing the control preserves a pending draft");
+
+  // AJAX form submit: failed validation keeps protection; valid submit re-baselines saved values.
+  const ajaxTitle = page.locator("#ajax-title");
+  const ajaxNote = page.locator("#ajax-note");
+  await ajaxTitle.press("End");
+  await ajaxTitle.press("2");
+  await ajaxNote.click();
+  await ajaxNote.pressSequentially("Saved note");
+  await expectDirty(true, "AJAX form edit before submit");
+  await page.evaluate(() => { (window as unknown as { rejectNextSubmit: boolean }).rejectNextSubmit = true; });
+  await page.locator("#ajax-save").click();
+  await Bun.sleep(50);
+  await expectDirty(true, "failed AJAX form validation keeps draft protected");
+  await page.evaluate(() => { (window as unknown as { rejectNextSubmit: boolean }).rejectNextSubmit = false; });
+  await page.locator("#ajax-save").click();
+  await Bun.sleep(50);
+  await expectDirty(false, "valid AJAX form submit clears protection and re-baselines fields");
+  await ajaxTitle.press("End");
+  await ajaxTitle.press("3");
+  await expectDirty(true, "subsequent edit after submit is protected");
+  await ajaxTitle.press("Backspace");
+  await expectDirty(false, "reverting to post-submit value clears protection");
+
+  // Closed/inert/disabled modal pauses protection and restores it if reopened with draft intact.
+  const modalInput = page.locator("#modal-input");
+  await modalInput.fill("modal draft");
+  await expectDirty(true, "visible modal draft");
+  await page.locator("#modal").evaluate(el => el.setAttribute("inert", ""));
+  await expectDirty(false, "inert modal pauses Form protection");
+  await page.locator("#modal").evaluate(el => el.removeAttribute("inert"));
+  await expectDirty(true, "reopening modal with draft restores Form protection");
+  await modalInput.evaluate(el => el.remove());
+  await expectDirty(false, "unmounting an edited control clears Form protection");
+
   const chatPage = await context.newPage();
   await chatPage.goto(chat);
   const message = chatPage.locator("#message");
   const composer = chatPage.locator("#composer");
   await message.fill("Ship it");
+  await composer.click();
   await composer.pressSequentially("Shipped");
   await expectDirty(true, "unsent chat drafts", chat);
   await chatPage.evaluate(() => (window as unknown as { send(): void }).send());
-  await expectDirty(false, "the app cleared both composers after sending", chat);
+  await expectDirty(false, "ProseMirror composer cleared with different placeholder after sending", chat);
+
+  // Embedded media without text in contenteditable still counts as a draft until cleared.
+  await composer.click();
+  await composer.press("a");
+  await composer.evaluate(el => {
+    el.innerHTML = '<p><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></p>';
+  });
+  await expectDirty(true, "pasted image without text stays protected", chat);
+  await chatPage.evaluate(() => (window as unknown as { send(): void }).send());
+  await expectDirty(false, "clearing pasted image releases protection", chat);
+
+  // Clearing one composer while another still has a draft keeps protection until both clear.
   await message.fill("Next");
+  await composer.click();
   await composer.pressSequentially("Next");
   await expectDirty(true, "a new draft after the app cleared the composers", chat);
-  await composer.evaluate(el => el.replaceChildren());
+  await composer.evaluate(el => {
+    el.innerHTML = '<p data-placeholder="Reply to Claude..." class="is-empty is-editor-empty"><br class="ProseMirror-trailingBreak"></p>';
+  });
   await expectDirty(true, "the textarea draft is still pending", chat);
   await message.evaluate((el: HTMLTextAreaElement) => { el.value = ""; });
   await expectDirty(false, "both composers cleared", chat);
+
+  // Slate-style placeholder node + zero-width characters clear cleanly.
+  const slate = chatPage.locator("#slate");
+  await slate.click();
+  await slate.pressSequentially("Reply");
+  await expectDirty(true, "Slate editor draft", chat);
+  await chatPage.evaluate(() => (window as unknown as { clearSlate(): void }).clearSlate());
+  await expectDirty(false, "Slate editor cleared with new placeholder text and zero-width char", chat);
+
+  // Contenteditable containing a nested task-list checkbox still computes a comparable signature.
+  const taskEditor = chatPage.locator("#task-editor");
+  await taskEditor.locator("p").click();
+  await taskEditor.press("End");
+  await taskEditor.press("!");
+  await expectDirty(true, "contenteditable with nested checkbox marks dirty", chat);
+  await taskEditor.press("Backspace");
+  await expectDirty(false, "contenteditable with nested checkbox clears when reverted", chat);
+
+  // SPA navigation that unmounts the landing composer (Claude /new -> /chat/:id) clears Form protection.
+  await composer.click();
+  await composer.pressSequentially("First prompt");
+  await expectDirty(true, "new-chat prompt before send", chat);
+  await chatPage.evaluate(() => (window as unknown as { sendAndNavigate(): void }).sendAndNavigate());
+  const chatUrlAfterNav = chatPage.url();
+  await expectDirty(false, "unmounting landing composer on SPA route transition clears Form", chatUrlAfterNav);
+
+  // Manual Sleep succeeds on a Form-protected background tab.
+  await message.fill("Manual sleep test");
+  await expectDirty(true, "draft before manual sleep", chatUrlAfterNav);
+  await options.bringToFront();
+  const chatStatus = await status(chatUrlAfterNav);
+  assert.equal(chatStatus.protectedReason, "Form");
+  assert.equal(chatStatus.canSleep, true);
+  assert.deepEqual(
+    await options.evaluate(tabId => chrome.runtime.sendMessage({ type: "discard_tab", tabId }), chatStatus.id),
+    { ok: true },
+    "manual discard_tab overrides Form protection",
+  );
+  const chatAfterDiscard = await status(chatUrlAfterNav);
+  assert.equal(chatAfterDiscard.discarded, true, "manually slept Form tab must be discarded");
   await chatPage.close();
   await page.bringToFront();
   await configure(false);
@@ -241,7 +373,7 @@ try {
   const clobberObsUrl = "https://clobber-obs.example.test/";
   await context.route(clobberObsUrl, route => route.fulfill({
     contentType: "text/html",
-    body: `<div id="tabCurbFormObserver"></div><input id="draft"><form><input name="elements"><input type="radio" name="grp" id="r1"><input type="radio" name="grp" id="r2"></form>`,
+    body: `<div id="tabCurbFormObserver"></div><input id="draft"><form id="clobber-form"><input name="elements"><input name="checkValidity"><input type="radio" name="grp" id="r1"><input type="radio" name="grp" id="r2"><button id="clobber-submit" type="submit">Go</button></form><script>document.querySelector("#clobber-form").addEventListener("submit", e => e.preventDefault());</script>`,
   }));
   await configure(false);
   const clobberObsPage = await context.newPage();
@@ -254,6 +386,8 @@ try {
   await clobberObsPage.goto(clobberObsUrl);
   await configure(true);
   await clobberObsPage.locator("#r1").click();
+  await clobberObsPage.locator("#clobber-submit").click();
+  await Bun.sleep(50);
   await clobberObsPage.locator("#draft").fill("edited");
   assert.deepEqual(clobberExceptions, [], "DOM clobbering must not cause uncaught exceptions in form-observer");
 

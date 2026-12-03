@@ -437,6 +437,9 @@ function renderOpenTabs(): void {
       const pill = document.createElement("span");
       pill.className = "pill";
       pill.textContent = tab.protectedReason;
+      if (tab.protectedReason === "Form") {
+        pill.title = "Protected from automatic sleep because of pending form edits";
+      }
       right.appendChild(pill);
     }
 
@@ -461,7 +464,9 @@ function renderOpenTabs(): void {
       const sleepBtn = document.createElement("button");
       sleepBtn.className = "item-action";
       sleepBtn.type = "button";
-      sleepBtn.title = "Put this tab to sleep now to free RAM";
+      sleepBtn.title = tab.protectedReason === "Form"
+        ? "Put this tab to sleep now (unsaved form edits will be lost)"
+        : "Put this tab to sleep now to free RAM";
       sleepBtn.textContent = "Sleep";
       sleepBtn.addEventListener("click", async (event) => {
         event.stopPropagation();

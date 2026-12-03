@@ -463,6 +463,26 @@ describe("eviction engine", () => {
       sampledAt: now,
     };
     expect(getTabProtectedReason(makeTab(2), cfg, formSample)).toBe("Form");
+    // Manual Sleep overrides Form protection while automatic sweeps keep it protected.
+    expect(computeOpenTabActions(makeTab(2), cfg, formSample)).toEqual({
+      protectedReason: "Form",
+      canKeep: false,
+      canSleep: true,
+      canClose: true,
+    });
+    expect(
+      computeOpenTabActions(
+        makeTab(2, { active: true }),
+        sanitizeConfig({ protectActive: false, protectUnsavedForms: true }),
+        formSample,
+        true,
+      ),
+    ).toEqual({
+      protectedReason: "Form",
+      canKeep: false,
+      canSleep: false,
+      canClose: true,
+    });
 
     // Upload protection is off by default even if an uploading tabId is present.
     expect(getTabProtectedReason(makeTab(3), cfg, undefined, true)).toBe(null);

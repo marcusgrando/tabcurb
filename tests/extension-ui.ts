@@ -229,9 +229,9 @@ try {
             checkedAt: Date.now(),
           },
           online: true,
-          loadedCount: 3,
+          loadedCount: 4,
           discardedCount: 0,
-          protectedCount: 0,
+          protectedCount: 2,
           openTabs: [
             {
               id: 101, url: "https://meet.google.com/abc", title: "Google Meet", discarded: false, kept: false,
@@ -253,6 +253,13 @@ try {
               memoryBytes: 120 * MiB, memorySource: "js_heap",
               jsHeapBytes: 120 * MiB, hasUnsavedForm: false, isPwa: false, canKeep: true, canSleep: true, canClose: true,
             },
+            {
+              id: 104, url: "https://claude.ai/chat/123", title: "Draft Chat", discarded: false, kept: false,
+              idleMinutes: 12, protectedReason: "Form", weightMultiplier: 1.2,
+              memoryBytes: 320 * MiB, memorySource: "process",
+              sharedProcessTabs: 1, sharedProcessTotalBytes: 320 * MiB,
+              jsHeapBytes: null, hasUnsavedForm: true, isPwa: false, canKeep: false, canSleep: true, canClose: true,
+            },
           ],
           recoverableSnapshot: null,
           updateAvailable: null,
@@ -272,6 +279,12 @@ try {
   const jsMeta = memPopup.getByRole("option", { name: /Fallback JS Tab/ }).locator(".item-meta");
   assert.equal(await jsMeta.innerText(), "JS 120 MB · docs.example.test · 5m idle");
   assert.match((await jsMeta.getAttribute("title")) ?? "", /JS heap estimate only/);
+  const formRow = memPopup.getByRole("option", { name: /Draft Chat/ });
+  assert.equal(await formRow.locator(".pill").innerText(), "Form");
+  assert.match((await formRow.locator(".pill").getAttribute("title")) ?? "", /automatic sleep/i);
+  const formSleepBtn = formRow.getByRole("button", { name: "Sleep", exact: true });
+  assert.ok(await formSleepBtn.isVisible(), "Form-protected tabs must still offer manual Sleep");
+  assert.match((await formSleepBtn.getAttribute("title")) ?? "", /unsaved form edits will be lost/i);
   await memPopup.close();
   assert.deepEqual(consoleErrors, [], "options.html and popup.html must load without CSP or runtime console errors");
 

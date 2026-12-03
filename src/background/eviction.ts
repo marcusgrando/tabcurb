@@ -103,13 +103,14 @@ export function computeOpenTabActions(
   const protectedReason = getTabProtectedReason(tab, config, sample, hasActiveUpload);
   const canClose = !tab.pinned && !tab.kept;
 
-  // Protected by a config rule or browser state (Internal, Loading, Active, Audio, Pinned, Allowlist, Form):
+  // Protected by a config rule or browser state (Internal, Loading, Active, Audio, Pinned, Allowlist, Sharing, PiP, Upload):
   // hide Keep/Sleep so manual actions never contradict active protection settings.
+  // Form protection still allows manual Sleep because users can judge when an SPA field does not hold a real draft.
   if (protectedReason !== null && protectedReason !== "Kept") {
     return {
       protectedReason,
       canKeep: false,
-      canSleep: false,
+      canSleep: protectedReason === "Form" && !tab.discarded && !isFocusedActive,
       canClose,
     };
   }

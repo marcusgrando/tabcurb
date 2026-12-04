@@ -9,6 +9,7 @@ export {
   pickSyncFolder,
   setDeviceName,
   setLastSyncAt,
+  uninstallNativeHost,
   utf8ByteLength,
   type DeviceMeta,
 } from "./sync/client.ts";

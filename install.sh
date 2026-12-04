@@ -139,15 +139,60 @@ esac
 EXT_DIR="$APP_DIR/extension"
 BIN_PATH="$APP_DIR/tabcurb-host"
 
+detect_browser() {
+  DETECTED_BROWSER_NAME=""
+  DETECTED_BROWSER_TARGET=""
+  if [ "$PLATFORM" = "darwin" ]; then
+    local app
+    for app in "Google Chrome" "Brave Browser" "Chromium"; do
+      if [ -d "/Applications/${app}.app" ] || [ -d "$HOME/Applications/${app}.app" ]; then
+        DETECTED_BROWSER_NAME="$app"
+        DETECTED_BROWSER_TARGET="$app"
+        return 0
+      fi
+    done
+  else
+    local bin
+    for bin in google-chrome google-chrome-stable brave-browser chromium chromium-browser; do
+      if command -v "$bin" >/dev/null 2>&1; then
+        DETECTED_BROWSER_NAME="$bin"
+        DETECTED_BROWSER_TARGET="$bin"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+open_browser_extensions() {
+  if [ -z "$DETECTED_BROWSER_TARGET" ]; then
+    return 1
+  fi
+  if [ "$PLATFORM" = "darwin" ]; then
+    open -a "$DETECTED_BROWSER_TARGET" "chrome://extensions" >/dev/null 2>&1 || return 1
+  else
+    "$DETECTED_BROWSER_TARGET" "chrome://extensions" >/dev/null 2>&1 &
+  fi
+  return 0
+}
+
 if [ "$UNINSTALL" -eq 1 ]; then
   for DIR in "${HOST_DIRS[@]}"; do
-    rm -f "$DIR/com.tabcurb.host.json"
+    rm -f "$DIR/com.tabcurb.host.json" "$DIR/com.tabcurb.host.json.lock"
   done
   rm -rf "$APP_DIR"
   rm -f "$HOME/.local/bin/tabcurb-host"
+  if [ "$PLATFORM" = "linux" ]; then
+    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/tabcurb"
+  fi
   printf '%sTabCurb removed.%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
-  echo "Removed $APP_DIR, ~/.local/bin/tabcurb-host, and native host manifests."
-  echo "If TabCurb is still listed in chrome://extensions, click Remove there."
+  echo "Removed TabCurb files, local settings, and native host manifests."
+  echo "Your cloud backup folder (if Folder Sync was enabled) was left untouched."
+  if [ "$INTERACTIVE" -eq 1 ] && detect_browser && open_browser_extensions; then
+    echo "Opened $DETECTED_BROWSER_NAME at chrome://extensions. Click Remove on TabCurb to finish removing the extension."
+  else
+    echo "Open chrome://extensions in Chrome and click Remove on TabCurb to finish removing the extension."
+  fi
   exit 0
 fi
 
@@ -204,43 +249,6 @@ verify_checksum() {
   if [ "$actual" != "$expected" ]; then
     fail "SHA-256 mismatch for ${asset} (expected ${expected}, got ${actual})."
   fi
-}
-
-detect_browser() {
-  DETECTED_BROWSER_NAME=""
-  DETECTED_BROWSER_TARGET=""
-  if [ "$PLATFORM" = "darwin" ]; then
-    local app
-    for app in "Google Chrome" "Brave Browser" "Chromium"; do
-      if [ -d "/Applications/${app}.app" ] || [ -d "$HOME/Applications/${app}.app" ]; then
-        DETECTED_BROWSER_NAME="$app"
-        DETECTED_BROWSER_TARGET="$app"
-        return 0
-      fi
-    done
-  else
-    local bin
-    for bin in google-chrome google-chrome-stable brave-browser chromium chromium-browser; do
-      if command -v "$bin" >/dev/null 2>&1; then
-        DETECTED_BROWSER_NAME="$bin"
-        DETECTED_BROWSER_TARGET="$bin"
-        return 0
-      fi
-    done
-  fi
-  return 1
-}
-
-open_browser_extensions() {
-  if [ -z "$DETECTED_BROWSER_TARGET" ]; then
-    return 1
-  fi
-  if [ "$PLATFORM" = "darwin" ]; then
-    open -a "$DETECTED_BROWSER_TARGET" "chrome://extensions" >/dev/null 2>&1 || return 1
-  else
-    "$DETECTED_BROWSER_TARGET" "chrome://extensions" >/dev/null 2>&1 &
-  fi
-  return 0
 }
 
 open_extension_folder() {

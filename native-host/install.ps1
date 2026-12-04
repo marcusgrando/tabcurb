@@ -3,14 +3,77 @@ param(
     [string]$ExtensionId,
     [switch]$FromSource,
     [switch]$Test,
+    [switch]$Uninstall,
+    [switch]$Yes,
     [string]$Version = "latest",
     [string]$Repo = "marcusgrando/tabcurb"
 )
 
 $ErrorActionPreference = "Stop"
 
+$InstallDir = Join-Path $env:LOCALAPPDATA "TabCurb"
+$ConfigDir = Join-Path $env:APPDATA "TabCurb"
+$BinPath = Join-Path $InstallDir "tabcurb-host.exe"
+$ManifestPath = Join-Path $InstallDir "com.tabcurb.host.json"
+
+$RegistryKeys = @(
+    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.tabcurb.host",
+    "HKCU:\Software\Chromium\NativeMessagingHosts\com.tabcurb.host",
+    "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.tabcurb.host"
+)
+
+function Find-ChromiumBrowser {
+    $Bases = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $Specs = @(
+        @{ Name = "Google Chrome"; RelPath = "Google\Chrome\Application\chrome.exe" },
+        @{ Name = "Brave"; RelPath = "BraveSoftware\Brave-Browser\Application\brave.exe" },
+        @{ Name = "Chromium"; RelPath = "Chromium\Application\chrome.exe" }
+    )
+    foreach ($Spec in $Specs) {
+        foreach ($Base in $Bases) {
+            $Candidate = Join-Path $Base $Spec.RelPath
+            if (Test-Path $Candidate) {
+                return @{ Name = $Spec.Name; Path = $Candidate }
+            }
+        }
+    }
+    return $null
+}
+
+if ($Uninstall) {
+    foreach ($Key in $RegistryKeys) {
+        if (Test-Path $Key) {
+            Remove-Item -Path $Key -Recurse -Force
+        }
+    }
+    if (Test-Path $InstallDir) {
+        Remove-Item -Path $InstallDir -Recurse -Force
+    }
+    if (Test-Path $ConfigDir) {
+        Remove-Item -Path $ConfigDir -Recurse -Force
+    }
+    Write-Host "TabCurb Local Companion removed." -ForegroundColor Green
+    Write-Host "Removed companion binary, local settings, and browser registrations."
+    Write-Host "Your cloud backup folder (if Folder Sync was enabled) was left untouched."
+    $Interactive = $false
+    if (-not $Yes -and [Environment]::UserInteractive) {
+        try {
+            $null = $Host.UI.RawUI
+            $Interactive = $true
+        } catch {}
+    }
+    $Browser = if ($Interactive) { Find-ChromiumBrowser } else { $null }
+    if ($Browser) {
+        Start-Process -FilePath $Browser.Path -ArgumentList "chrome://extensions"
+        Write-Host "Opened $($Browser.Name) at chrome://extensions. Click Remove on TabCurb to finish removing the extension."
+    } else {
+        Write-Host "Open chrome://extensions in Chrome and click Remove on TabCurb to finish removing the extension."
+    }
+    exit 0
+}
+
 if (-not $ExtensionId) {
-    Write-Error "Usage: install.ps1 [-FromSource] [-Test] <chrome-extension-id>`nCopy the full 32-character Extension ID from chrome://extensions or TabCurb Settings."
+    Write-Error "Usage: install.ps1 [-FromSource] [-Test] <chrome-extension-id>`n       install.ps1 -Uninstall [-Yes]`nCopy the full 32-character Extension ID from chrome://extensions or TabCurb Settings."
     exit 1
 }
 
@@ -19,9 +82,6 @@ if ($ExtensionId -notmatch '^[a-p]{32}$') {
     exit 1
 }
 
-$InstallDir = Join-Path $env:LOCALAPPDATA "TabCurb"
-$BinPath = Join-Path $InstallDir "tabcurb-host.exe"
-$ManifestPath = Join-Path $InstallDir "com.tabcurb.host.json"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { "" }
@@ -130,12 +190,6 @@ if ($VersionOut -match '^tabcurb-host \d+\.\d+\.\d+$') {
     Set-Content -Path $ManifestPath -Value $Manifest -Encoding UTF8
 }
 
-$RegistryKeys = @(
-    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.tabcurb.host",
-    "HKCU:\Software\Chromium\NativeMessagingHosts\com.tabcurb.host",
-    "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.tabcurb.host"
-)
-
 foreach ($Key in $RegistryKeys) {
     New-Item -Path $Key -Force | Out-Null
     Set-ItemProperty -Path $Key -Name "(default)" -Value $ManifestPath
@@ -146,3 +200,6 @@ if ($Test) {
     Write-Host "Self-test (--once):"
     & $BinPath --once
 }
+
+Write-Host ""
+Write-Host "Local Companion installed. Return to TabCurb Settings in Chrome and click Connect." -ForegroundColor Green

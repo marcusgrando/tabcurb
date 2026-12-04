@@ -97,6 +97,7 @@ import {
   setLocalConfigVersion,
   syncPendingLocalSnapshots,
   setLastSyncAt,
+  uninstallNativeHost,
 } from "./sync.ts";
 import {
   clearKeptTabIds,
@@ -1272,6 +1273,8 @@ async function handleMessage(message: BackgroundMessage): Promise<unknown> {
     }
     case "test_native_host":
       return pingNativeHost();
+    case "uninstall_native_host":
+      return uninstallNativeHost();
     case "get_sync_status":
       return getSyncStatus();
     case "get_synced_devices":

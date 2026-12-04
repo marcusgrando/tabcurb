@@ -24,9 +24,16 @@ try {
   await options.getByRole("link", { name: "Protections", exact: true }).click();
   assert.equal(new URL(options.url()).hash, "#protections");
 
-  // First install opens Settings with the Quick setup card.
+  // First install opens Settings with the Quick setup card and inline companion install guide.
   await options.locator("#setup-card").waitFor({ state: "visible" });
   assert.equal(await options.locator("#setup-card .setup-step").count(), 3);
+  assert.ok(await options.locator("#setup-native-guide").isVisible());
+  const extensionId = new URL(worker.url()).host;
+  const setupCmd = await options.locator("#setup-install-cmd").innerText();
+  assert.ok(setupCmd.includes(extensionId), "Quick setup install command must include the live extension ID");
+  assert.equal(setupCmd, await options.locator("#install-cmd").innerText());
+  assert.ok(await options.locator("#btn-setup-copy-install").isVisible());
+  assert.match(await options.locator("#setup-terminal-step").innerText(), /Terminal/i);
   await options.setViewportSize({ width: 320, height: 700 });
   assert.ok(await options.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await options.setViewportSize({ width: 1024, height: 720 });
@@ -286,6 +293,142 @@ try {
   assert.ok(await formSleepBtn.isVisible(), "Form-protected tabs must still offer manual Sleep");
   assert.match((await formSleepBtn.getAttribute("title")) ?? "", /unsaved form edits will be lost/i);
   await memPopup.close();
+
+  // Quick setup translates native host missing errors into layperson steps and hides the guide once connected.
+  const setupMockPage = await context.newPage();
+  trackErrors(setupMockPage);
+  await setupMockPage.addInitScript(() => {
+    let attempts = 0;
+    let connected = false;
+    let grantedNative = false;
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36",
+      configurable: true,
+    });
+    Object.defineProperty(navigator, "platform", {
+      value: "MacIntel",
+      configurable: true,
+    });
+    const origContains = chrome.permissions.contains.bind(chrome.permissions);
+    const origRequest = chrome.permissions.request.bind(chrome.permissions);
+    chrome.permissions.contains = ((perms: chrome.permissions.Permissions) => {
+      if (perms.permissions?.includes("nativeMessaging")) return Promise.resolve(grantedNative);
+      return origContains(perms);
+    }) as typeof chrome.permissions.contains;
+    chrome.permissions.request = ((perms: chrome.permissions.Permissions) => {
+      if (perms.permissions?.includes("nativeMessaging")) {
+        grantedNative = true;
+        return Promise.resolve(true);
+      }
+      return origRequest(perms);
+    }) as typeof chrome.permissions.request;
+    const origSend = chrome.runtime.sendMessage.bind(chrome.runtime) as (...args: unknown[]) => unknown;
+    chrome.runtime.sendMessage = ((msg: any, ...rest: any[]) => {
+      if (msg?.type === "test_native_host") {
+        attempts += 1;
+        if (attempts === 1) {
+          return Promise.resolve({ ok: false, error: "Specified native messaging host not found." });
+        }
+        connected = true;
+        return Promise.resolve({ ok: true, version: "0.12.0", platform: "darwin" });
+      }
+      if (msg?.type === "uninstall_native_host") {
+        (window as unknown as { __uninstallLog?: string[] }).__uninstallLog ??= [];
+        (window as unknown as { __uninstallLog: string[] }).__uninstallLog.push("host");
+        return Promise.resolve({ ok: true, removed: ["/mock/tabcurb-host"], warnings: [] });
+      }
+      if (msg?.type === "get_sync_status") {
+        return Promise.resolve({
+          enabled: false,
+          syncDir: null,
+          hostConnected: connected && grantedNative,
+          hostVersion: connected && grantedNative ? "0.12.0" : null,
+          supportsUninstall: connected && grantedNative,
+          hostOutdated: false,
+          writable: false,
+          lastSyncAt: null,
+          lastError: null,
+          deviceId: "dev-ui-1",
+          deviceName: "Test-Mac",
+        });
+      }
+      return origSend(msg, ...rest);
+    }) as typeof chrome.runtime.sendMessage;
+    chrome.management.uninstallSelf = ((opts?: chrome.management.UninstallOptions) => {
+      (window as unknown as { __uninstallLog?: string[] }).__uninstallLog ??= [];
+      (window as unknown as { __uninstallLog: string[] }).__uninstallLog.push(`self:${Boolean(opts?.showConfirmDialog)}`);
+      return Promise.resolve();
+    }) as typeof chrome.management.uninstallSelf;
+  });
+  await setupMockPage.goto(new URL("options.html?setup=1", worker.url()).href);
+  await setupMockPage.locator("#setup-card").waitFor({ state: "visible" });
+  assert.match(await setupMockPage.locator("#setup-terminal-step").innerText(), /Cmd\+Space.*Terminal.*Cmd\+V/s);
+  assert.match(await setupMockPage.locator("#uninstall-cmd").innerText(), /native-host\/install\.sh.*--uninstall/);
+  assert.match(await setupMockPage.locator("#uninstall-terminal-step").innerText(), /Cmd\+Space.*Terminal.*Cmd\+V/s);
+  await setupMockPage.locator("#btn-setup-native").click();
+  await setupMockPage.locator("#setup-native-status.err").waitFor({ state: "visible" });
+  const missingErr = await setupMockPage.locator("#setup-native-status").innerText();
+  assert.match(missingErr, /Helper not installed yet.*Terminal.*Retry/);
+  assert.doesNotMatch(missingErr, /Specified native messaging host not found/);
+  assert.ok(await setupMockPage.locator("#setup-native-guide").isVisible());
+  assert.equal(await setupMockPage.locator("#btn-setup-native").innerText(), "Retry");
+  await setupMockPage.locator("#btn-setup-native").click();
+  await setupMockPage.locator("#setup-native-status.ok").waitFor({ state: "visible" });
+  assert.ok(await setupMockPage.locator("#setup-native-guide").isHidden(), "Install guide must hide once companion connects");
+  assert.ok(await setupMockPage.locator("#btn-setup-native").isHidden());
+  assert.match(await setupMockPage.locator("#setup-native-status").innerText(), /Connected \(v0\.12\.0/);
+  await setupMockPage.locator("#btn-uninstall-all").click();
+  await setupMockPage.locator("#uninstall-confirm").waitFor({ state: "visible" });
+  assert.match(await setupMockPage.locator("#uninstall-confirm-note").innerText(), /Local Companion.*Chrome extension/i);
+  await setupMockPage.locator("#btn-uninstall-confirm").click();
+  await setupMockPage.waitForFunction(() => ((window as unknown as { __uninstallLog?: string[] }).__uninstallLog?.length ?? 0) === 2);
+  const uninstallLog = await setupMockPage.evaluate(() => (window as unknown as { __uninstallLog?: string[] }).__uninstallLog);
+  assert.deepEqual(uninstallLog, ["host", "self:false"]);
+  await setupMockPage.close();
+
+  const winSetupPage = await context.newPage();
+  trackErrors(winSetupPage);
+  await winSetupPage.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36",
+      configurable: true,
+    });
+    Object.defineProperty(navigator, "platform", {
+      value: "Win32",
+      configurable: true,
+    });
+  });
+  await winSetupPage.goto(new URL("options.html?setup=1", worker.url()).href);
+  await winSetupPage.locator("#setup-card").waitFor({ state: "visible" });
+  assert.match(await winSetupPage.locator("#setup-install-cmd").innerText(), /native-host\/install\.ps1/);
+  assert.match(await winSetupPage.locator("#setup-terminal-step").innerText(), /PowerShell.*Start menu.*Ctrl\+V/s);
+  assert.match(await winSetupPage.locator("#uninstall-cmd").innerText(), /native-host\/install\.ps1.*-Uninstall/);
+  assert.match(await winSetupPage.locator("#uninstall-terminal-step").innerText(), /PowerShell.*Start menu.*Ctrl\+V/s);
+  await winSetupPage.close();
+
+  // ChromeOS hides companion install/uninstall commands while keeping extension uninstall available.
+  const crosSetupPage = await context.newPage();
+  trackErrors(crosSetupPage);
+  await crosSetupPage.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36",
+      configurable: true,
+    });
+    Object.defineProperty(navigator, "platform", {
+      value: "Linux x86_64",
+      configurable: true,
+    });
+  });
+  await crosSetupPage.goto(new URL("options.html?setup=1", worker.url()).href);
+  await crosSetupPage.locator("#setup-card").waitFor({ state: "visible" });
+  assert.ok(await crosSetupPage.locator("#setup-native-guide").isHidden());
+  assert.ok(await crosSetupPage.locator("#btn-setup-native").isHidden());
+  assert.match(await crosSetupPage.locator("#setup-native-status").innerText(), /ChromeOS/);
+  assert.ok(await crosSetupPage.locator("#system-install-cmd-row").isHidden());
+  assert.ok(await crosSetupPage.locator("#uninstall-manual-wrap").isHidden());
+  assert.ok(await crosSetupPage.locator("#btn-uninstall-all").isVisible());
+  await crosSetupPage.close();
+
   assert.deepEqual(consoleErrors, [], "options.html and popup.html must load without CSP or runtime console errors");
 
   console.log("Settings and tab palette passed in Chromium.");

@@ -262,6 +262,7 @@ export interface SyncStatus {
   recommendedHostVersion?: string;
   hostVersion?: string | null;
   supportsDeviceManagement?: boolean;
+  supportsUninstall?: boolean;
   enabled: boolean;
   syncDir: string | null;
   writable: boolean;
@@ -321,6 +322,7 @@ export type BackgroundMessage =
   | { type: "restore_snapshot"; id: string; targetWindowId?: number; mode?: RestoreMode; relPath?: string }
   | { type: "save_config"; config: Partial<TabCurbConfig> }
   | { type: "test_native_host" }
+  | { type: "uninstall_native_host" }
   | { type: "get_sync_status" }
   | { type: "get_synced_devices" }
   | { type: "remove_synced_device"; targetDeviceId: string }

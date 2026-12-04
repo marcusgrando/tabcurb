@@ -86,6 +86,8 @@ interface NativeHostResponse {
   content?: string;
   deleted?: boolean;
   files?: NativeSyncFileEntry[];
+  removed?: string[];
+  warnings?: string[];
 }
 
 export type SyncReadResult<T> =
@@ -268,6 +270,7 @@ function buildDisabledSyncStatus(
     hostOutdated: false,
     hostVersion: null,
     supportsDeviceManagement: false,
+    supportsUninstall: false,
     enabled: false,
     syncDir: null,
     writable: false,
@@ -296,6 +299,7 @@ export async function getSyncStatus(): Promise<SyncStatus> {
 
   const supportsDestination = resp.capabilities?.includes("expected_dir") === true;
   const supportsDeviceManagement = resp.capabilities?.includes("manage_devices") === true;
+  const supportsUninstall = resp.capabilities?.includes("uninstall_host") === true;
   const refreshedIdentity = await loadDeviceIdentity(resp.hostname);
 
   return buildDisabledSyncStatus(refreshedIdentity, lastSyncAt, {
@@ -305,6 +309,7 @@ export async function getSyncStatus(): Promise<SyncStatus> {
     recommendedHostVersion: RECOMMENDED_HOST_VERSION,
     hostVersion: resp.version ?? null,
     supportsDeviceManagement,
+    supportsUninstall,
     enabled: Boolean(resp.enabled),
     syncDir: resp.syncDir ?? null,
     writable: Boolean(resp.writable),
@@ -331,6 +336,32 @@ export async function pickSyncFolder(): Promise<{ ok: boolean; path?: string; ca
     path: resp.path,
     cancelled: resp.cancelled,
     error: resp.error,
+  };
+}
+
+export async function uninstallNativeHost(): Promise<{
+  ok: boolean;
+  unsupported?: boolean;
+  removed?: string[];
+  warnings?: string[];
+  error?: string;
+}> {
+  const resp = await sendNativeCommand({ cmd: "uninstall_host" });
+  if (!resp) {
+    return { ok: false, error: "Local Companion is not connected." };
+  }
+  if (!resp.ok) {
+    return {
+      ok: false,
+      unsupported: resp.error === "unknown command",
+      error: resp.error ?? "Failed to uninstall Local Companion.",
+    };
+  }
+  await setFolderSyncOptedIn(false, null);
+  return {
+    ok: true,
+    removed: Array.isArray(resp.removed) ? resp.removed : [],
+    warnings: Array.isArray(resp.warnings) ? resp.warnings : [],
   };
 }
 

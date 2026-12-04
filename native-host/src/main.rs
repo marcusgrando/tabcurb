@@ -1,4 +1,5 @@
 mod sync;
+mod uninstall;
 mod updater;
 
 use serde::Deserialize;
@@ -173,6 +174,7 @@ fn main() {
     }
 
     let mut handled_any = false;
+    let mut skip_self_update = false;
     {
         let stdin = io::stdin();
         let stdout = io::stdout();
@@ -186,15 +188,19 @@ fn main() {
                 return;
             }
         } {
-            let response = handle_request(&msg);
+            let (response, uninstalled) = handle_request_with_flags(&msg);
             if write_native_message(&mut writer, &response).is_err() {
                 return;
             }
             handled_any = true;
+            if uninstalled {
+                skip_self_update = true;
+                break;
+            }
         }
     }
 
-    if handled_any {
+    if handled_any && !skip_self_update {
         updater::maybe_schedule_self_update();
     }
 }
@@ -358,14 +364,20 @@ fn run_write_manifest(args: &[String]) -> Result<(), String> {
     write_native_host_manifest(std::path::Path::new(manifest_path), bin_path, ext_id)
 }
 
+#[cfg(test)]
 fn handle_request(payload: &str) -> String {
+    handle_request_with_flags(payload).0
+}
+
+fn handle_request_with_flags(payload: &str) -> (String, bool) {
     let req: NativeRequest = match serde_json::from_str(payload) {
         Ok(r) => r,
-        Err(err) => return format_error_json(&format!("invalid request JSON: {err}")),
+        Err(err) => return (format_error_json(&format!("invalid request JSON: {err}")), false),
     };
+    let is_uninstall = req.cmd == "uninstall_host";
     match dispatch_request(req) {
-        Ok(value) => value.to_string(),
-        Err(err) => format_error_json(&err),
+        Ok(value) => (value.to_string(), is_uninstall),
+        Err(err) => (format_error_json(&err), false),
     }
 }
 
@@ -377,7 +389,7 @@ fn dispatch_request(req: NativeRequest) -> Result<serde_json::Value, String> {
                 "ok": true,
                 "version": HOST_VERSION,
                 "platform": env::consts::OS,
-                "capabilities": ["chrome_memory", "tab_memory", "memory_breakdown", "folder_sync", "expected_dir", "manage_devices"],
+                "capabilities": ["chrome_memory", "tab_memory", "memory_breakdown", "folder_sync", "expected_dir", "manage_devices", "uninstall_host"],
                 "syncEnabled": status.enabled,
                 "syncDir": status.sync_dir,
                 "hostname": status.hostname,
@@ -441,6 +453,14 @@ fn dispatch_request(req: NativeRequest) -> Result<serde_json::Value, String> {
             let files = dest.list(req.rel_prefix.as_deref(), req.max_depth)?;
             Ok(json!({ "ok": true, "files": files }))
         }
+        "uninstall_host" => {
+            let report = uninstall::uninstall_host()?;
+            Ok(json!({
+                "ok": true,
+                "removed": report.removed,
+                "warnings": report.warnings,
+            }))
+        }
         _ => Err("unknown command".to_string()),
     }
 }
@@ -449,7 +469,7 @@ fn sync_status_json(status: sync::SyncStatus) -> serde_json::Value {
     json!({
         "ok": true,
         "enabled": status.enabled,
-        "capabilities": ["folder_sync", "expected_dir", "manage_devices"],
+        "capabilities": ["folder_sync", "expected_dir", "manage_devices", "uninstall_host"],
         "version": HOST_VERSION,
         "syncDir": status.sync_dir,
         "writable": status.writable,
@@ -1823,6 +1843,7 @@ mod tests {
             "folder_sync",
             "expected_dir",
             "manage_devices",
+            "uninstall_host",
         ] {
             assert!(
                 caps.iter().any(|c| c.as_str() == Some(required)),

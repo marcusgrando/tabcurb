@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { computeBadge } from "../src/background/badge.ts";
-import { buildCompanionInstallCommand, buildQuickUpdateCommand } from "../src/shared/config.ts";
+import {
+  buildCompanionInstallCommand,
+  buildCompanionUninstallCommand,
+  buildQuickUpdateCommand,
+} from "../src/shared/config.ts";
 import {
   RECOMMENDED_HOST_VERSION,
   UPDATE_CHECK_INTERVAL_MS,
@@ -95,6 +99,18 @@ describe("update semver and resolution", () => {
     );
     expect(buildCompanionInstallCommand(extId, "bad;cmd", "Mozilla/5.0 (Linux)")).toBe(
       `curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/native-host/install.sh | bash -s -- ${extId}`,
+    );
+  });
+
+  test("builds companion uninstall command conditional by OS and pinned to validated tag", () => {
+    expect(buildCompanionUninstallCommand("0.12.1", "Mozilla/5.0 (Macintosh)")).toBe(
+      "curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/v0.12.1/native-host/install.sh | bash -s -- --uninstall",
+    );
+    expect(buildCompanionUninstallCommand("0.12.1", "Mozilla/5.0 (Windows NT 10.0)")).toBe(
+      "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/marcusgrando/tabcurb/v0.12.1/native-host/install.ps1))) -Uninstall",
+    );
+    expect(buildCompanionUninstallCommand("bad;cmd", "Mozilla/5.0 (Linux)")).toBe(
+      "curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/native-host/install.sh | bash -s -- --uninstall",
     );
   });
 

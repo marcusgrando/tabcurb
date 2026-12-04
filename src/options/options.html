@@ -35,14 +35,34 @@
           <li id="setup-step-native" class="setup-step">
             <span class="setup-badge" aria-hidden="true">1</span>
             <div class="setup-step-body">
-              <strong>Connect Local Companion</strong>
+              <strong>Install &amp; connect Local Companion (optional)</strong>
               <p class="hint">
-                Optional. Measures exact Chrome and per-tab RAM for heaviest-first sleep and enables Folder Sync. Install it with the command under System (already pre-registered if you used the Quick Install script).
+                Unlocks exact Chrome RAM limits, heaviest-first sleep, and Folder Sync. TabCurb already works without it.
               </p>
+              <div id="setup-native-guide" class="setup-guide">
+                <p class="setup-guide-why">
+                  Chrome does not let extensions read Chrome’s exact RAM or save files to your folders on their own. Install this small helper once on your computer. It stays local and updates itself automatically.
+                </p>
+                <ol class="setup-substeps">
+                  <li>
+                    <span>Copy this install command:</span>
+                    <div class="install-cmd-row">
+                      <code id="setup-install-cmd"></code>
+                      <button id="btn-setup-copy-install" type="button" class="secondary small">Copy command</button>
+                    </div>
+                  </li>
+                  <li id="setup-terminal-step">
+                    Open your <strong>Terminal</strong>, paste the command, and press <kbd>Enter</kbd>. Wait a few seconds until it prints “Registered”.
+                  </li>
+                  <li>
+                    Come back here and click <strong>Connect</strong>. Chrome will ask to allow TabCurb to talk to the helper.
+                  </li>
+                </ol>
+              </div>
+              <div id="setup-native-actions" class="setup-native-actions">
+                <button id="btn-setup-native" type="button" class="small">Connect</button>
+              </div>
               <div id="setup-native-status" class="status-text" role="status"></div>
-            </div>
-            <div class="cap-buttons">
-              <button id="btn-setup-native" type="button" class="small">Connect</button>
             </div>
           </li>
 
@@ -299,19 +319,19 @@
       <section id="system">
         <h2>System</h2>
 
-        <div class="cap-row">
+        <div class="cap-row" id="system-native-row">
           <div>
             <strong>Local Companion</strong>
-            <p class="hint">
-              Measures exact Chrome and per-tab RAM and enables Folder Sync. Run this command to install the companion on your computer.
+            <p class="hint" id="system-native-hint">
+              Optional helper for exact Chrome RAM limits and Folder Sync. Copy the command below, paste it into your Terminal, press Enter, then click Enable and Test.
             </p>
-            <div class="install-cmd-row">
+            <div id="system-install-cmd-row" class="install-cmd-row">
               <code id="install-cmd"></code>
               <button id="btn-copy-install" type="button" class="secondary small">Copy</button>
             </div>
             <div id="native-status" class="status-text" role="status"></div>
           </div>
-          <div class="cap-buttons">
+          <div id="system-native-buttons" class="cap-buttons">
             <button id="btn-native-perm" type="button">Enable</button>
             <button id="btn-native-test" type="button" class="secondary">Test</button>
           </div>
@@ -333,6 +353,48 @@
           </div>
           <div class="cap-buttons">
             <button id="btn-copy-update-opt" type="button" class="secondary small hidden">Copy update command</button>
+          </div>
+        </div>
+
+        <div class="cap-row cap-row-stack" id="system-uninstall-row">
+          <div>
+            <strong>Uninstall TabCurb</strong>
+            <p class="hint">
+              Removes TabCurb and its local settings. Any cloud backup folder you chose for Folder Sync is kept intact.
+            </p>
+            <div class="setup-guide" id="uninstall-guide">
+              <p class="setup-guide-why" id="uninstall-summary">
+                Click <strong>Uninstall TabCurb</strong> below to remove the Local Companion (if connected), its local settings, and the Chrome extension together.
+              </p>
+              <div id="uninstall-actions" class="setup-native-actions">
+                <button id="btn-uninstall-all" type="button" class="secondary small danger-btn">Uninstall TabCurb</button>
+              </div>
+              <div id="uninstall-confirm" class="confirm-prompt hidden">
+                <span class="confirm-note" id="uninstall-confirm-note"></span>
+                <button id="btn-uninstall-confirm" type="button" class="small danger-btn">Confirm uninstall</button>
+                <button id="btn-uninstall-cancel" type="button" class="secondary small">Cancel</button>
+              </div>
+              <div id="uninstall-status" class="status-text" role="status"></div>
+
+              <div id="uninstall-manual-wrap" class="uninstall-manual">
+                <p class="uninstall-manual-title">Or remove the Local Companion and extension manually:</p>
+                <ol class="setup-substeps">
+                  <li>
+                    <span>Copy this uninstall command:</span>
+                    <div class="install-cmd-row">
+                      <code id="uninstall-cmd"></code>
+                      <button id="btn-copy-uninstall" type="button" class="secondary small">Copy command</button>
+                    </div>
+                  </li>
+                  <li id="uninstall-terminal-step">
+                    Open your <strong>Terminal</strong>, paste the command, and press <kbd>Enter</kbd>. It removes the helper binary, local settings, and browser registrations.
+                  </li>
+                  <li>
+                    Remove the extension in Chrome: right-click the TabCurb icon in Chrome’s toolbar and choose <strong>Remove from Chrome</strong> (or open <code>chrome://extensions</code> and click <strong>Remove</strong>).
+                  </li>
+                </ol>
+              </div>
+            </div>
           </div>
         </div>
       </section>

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Everything runs locally on your machine. No accounts, no telemetry. Only an optional daily check to GitHub Releases notifies you of new versions. See <a href="PRIVACY.md">PRIVACY.md</a>.
+  Everything runs locally on your machine. No accounts, no telemetry. See <a href="PRIVACY.md">PRIVACY.md</a>.
 </p>
 
 ## Preview
@@ -27,55 +27,34 @@
 
 ## Install
 
-TabCurb is installed with a guided one-command installer that sets up both the Chrome extension and the Local Companion in a permanent app folder (never `Downloads` or `/tmp`), verifies SHA-256 checksums, registers your Extension ID automatically, copies the folder path to your clipboard, and offers to open Chrome and the extension folder for you.
+1. Install TabCurb from the **[Chrome Web Store](https://chromewebstore.google.com/detail/tabcurb/lnbgadenkmlfnikfdgeocaedmjkagnfk)**.
+2. After installing, TabCurb Settings opens with **Quick setup**. Follow the steps shown for your operating system (macOS, Windows, or Linux) if you want to add the optional Local Companion, enable page protections, or pick a cloud folder for backups.
 
-### 1. Run the installer
+TabCurb works immediately after installing from the Chrome Web Store: startup tab discarding, system-memory-pressure eviction, fallback Weighted Eviction, the open-tabs palette, and all tab protections work without extra software. Chrome keeps the extension updated automatically.
 
-- **macOS / Linux (Terminal):**
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/install.sh | bash
-  ```
-- **Windows (PowerShell):**
-  ```powershell
-  irm https://raw.githubusercontent.com/marcusgrando/tabcurb/main/install.ps1 | iex
-  ```
+### Optional Local Companion
 
-For non-interactive installs, pass `--yes` on macOS/Linux (`curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/install.sh | bash -s -- --yes`) or `-Yes` on Windows (`& ([scriptblock]::Create((irm https://raw.githubusercontent.com/marcusgrando/tabcurb/main/install.ps1))) -Yes`).
+Chrome does not allow extensions to read exact browser process memory or keep background write access to local folders across restarts. Two optional features use the open-source Local Companion (`tabcurb-host`), installed in one step from **Quick setup** (or **Settings -> System -> Local Companion**):
 
-### 2. Load the extension in Chrome (one-time)
+- **Exact Chrome & Per-Tab RAM:** Reads Chrome's actual OS process memory (`phys_footprint` on macOS, PSS/RSS on Linux, Working Set and per-renderer Private Bytes on Windows) and attributes each renderer process to its open tabs.
+- **Automatic Folder Sync:** Writes conflict-free session snapshots directly to your iCloud Drive, Google Drive, OneDrive, Dropbox, or Syncthing folder in the background without an external server or cloud account.
 
-When the installer finishes, press **Enter** to open Chrome at `chrome://extensions` and the folder containing `extension`:
+Once installed, `tabcurb-host` stays local and updates itself automatically from GitHub Releases (checked at most once every 5 minutes after normal calls, verified by SHA-256 checksums, opt-out via `TABCURB_NO_AUTO_UPDATE=1`). On ChromeOS, the Local Companion is not needed because ChromeOS manages tab memory under pressure on its own.
 
-1. Turn on **Developer mode** (top right of `chrome://extensions`).
-2. Drag the `extension` folder onto the `chrome://extensions` page, or click **Load unpacked** and paste the path already copied to your clipboard (`Cmd+Shift+G` then `Cmd+V` on macOS, `Ctrl+V` on Windows/Linux).
-3. TabCurb Settings opens automatically with a **Quick setup** card. Click **Connect** to enable the pre-registered Local Companion, optionally enable **Weighted Eviction**, and pick a cloud folder for **Folder Sync** in one click.
+## Uninstall
 
-### Update and Uninstall
+- **From Chrome (all in one):** Open TabCurb **Settings -> System -> Uninstall TabCurb** and confirm. When the Local Companion is connected, this removes the companion binary, its local settings, browser registrations, and the Chrome extension together.
+- **From Terminal / PowerShell:** Run the command for your system. It removes the Local Companion binary, local settings, and browser registrations, then opens `chrome://extensions` so you can click **Remove** on TabCurb:
+  - **macOS / Linux (Terminal):**
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/native-host/install.sh | bash -s -- --uninstall
+    ```
+  - **Windows (PowerShell):**
+    ```powershell
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/marcusgrando/tabcurb/main/native-host/install.ps1))) -Uninstall
+    ```
 
-- **Update:** Re-run the same install command above, then click the **Reload** icon on the TabCurb card in `chrome://extensions`.
-- **Uninstall (macOS / Linux):**
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/install.sh | bash -s -- --uninstall
-  ```
-- **Uninstall (Windows PowerShell):**
-  ```powershell
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/marcusgrando/tabcurb/main/install.ps1))) -Uninstall
-  ```
-  Then click **Remove** on the TabCurb card in `chrome://extensions`.
-- **Manual ZIP (extension only, no Local Companion):** Download `tabcurb-extension.zip` from the [latest GitHub Release](https://github.com/marcusgrando/tabcurb/releases/latest), unzip to a permanent folder, and load via `chrome://extensions` -> **Developer mode** -> **Load unpacked**.
-
-### About the Chrome Web Store and Local Companion
-
-The Chrome Web Store installs the standalone extension package, keeps it updated automatically, and gives TabCurb a fixed Extension ID (compatible with corporate Chrome extension allowlists and requiring no Developer mode). Chrome does not allow an extension to install, register, or execute a local binary on its own.
-
-Without the Local Companion, TabCurb still handles startup tab discarding, system-memory-pressure eviction, fallback Weighted Eviction, the open-tabs palette, and all tab protections.
-
-Two optional capabilities require the Local Companion (`tabcurb-host`):
-
-- **Exact Chrome & Per-Tab RAM:** Chrome extensions have no API to read Chrome's or individual tabs' real memory usage. They can only see system-wide free RAM and main-thread JS heap. The Local Companion reads Chrome's actual OS process memory (`phys_footprint` on macOS, PSS/RSS on Linux, Working Set and per-renderer Private Bytes on Windows) and attributes each renderer process to its open tabs.
-- **Automatic Folder Sync:** Chrome revokes background write access for browser-picked folders after a restart. The Local Companion writes conflict-free session snapshots directly to your iCloud Drive, Google Drive, OneDrive, Dropbox, or Syncthing folder in the background without an external server or cloud account.
-
-If you install from the Chrome Web Store and want those two capabilities, copy the companion-only command shown in **Settings** -> **System** -> **Local Companion**. Once installed, `tabcurb-host` checks GitHub Releases in the background at most once every 5 minutes after normal calls, verifies SHA-256 checksums, and updates itself automatically (set `TABCURB_NO_AUTO_UPDATE=1` to disable). The companion protocol is strictly backward-compatible across versions. If you prefer a single-step unpacked install, use the guided script above. See [docs/chrome-web-store.md](docs/chrome-web-store.md) for store publishing and GitHub Actions automation details.
+Any cloud backup folder you chose for Folder Sync is never deleted during uninstall.
 
 ## How Memory-Banded Eviction Works
 
@@ -107,7 +86,7 @@ TabCurb protects active, audible, pinned, kept, and allowlisted tabs by default.
 
 ## Optional Capabilities
 
-- **Exact Chrome & Per-Tab RAM:** Measures exact Chrome and per-tab renderer memory (PSS/RSS on Linux, `phys_footprint` on macOS, Working Set and per-renderer Private Bytes on Windows) instead of OS-wide RAM or JS heap alone. Pre-installed by the installer above. If you installed via manual ZIP, copy the one-liner shown in TabCurb **Settings** -> **System** -> **Local Companion**.
+- **Exact Chrome & Per-Tab RAM:** Measures exact Chrome and per-tab renderer memory (PSS/RSS on Linux, `phys_footprint` on macOS, Working Set and per-renderer Private Bytes on Windows) instead of OS-wide RAM or JS heap alone. Follow step 1 of **Quick setup** (or **Settings -> System -> Local Companion**) to install it for your operating system.
 - **Weighted Eviction & Page Protections:** In **Settings** -> **Memory**, toggle **Sleep heaviest tabs first (Weighted Eviction)** to discard heavier tabs first at the size threshold (default `100%`) using exact per-tab OS memory from the Local Companion, or fallback page heuristics (JS heap, DOM size, and media elements) when the companion is not installed. Optional page access under **Settings** -> **Protections** also protects unsaved form edits, active screen sharing, and Picture-in-Picture, and revokes automatically when turned off.
 - **Active upload detection (off by default):** In **Settings** -> **Protections**, toggle **Protect tabs with active uploads** to pause sleeping while a tab has an active HTTP upload (`POST`/`PUT`/`PATCH` file, multipart, binary, or chunked transfer) and during brief 20-second gaps between chunks. The palette shows `Upload` while protected. Turning it off revokes `webRequest` access automatically. Off by default because Chrome's `webRequest` filter cannot restrict by HTTP method and wakes the extension on background XHR/fetch traffic. Uploads sent from Service Workers, WebSockets, or WebRTC cannot be detected automatically (use `Keep` or **Protected sites** for those).
 - **Folder Sync & Session Snapshots:** Choose any local or cloud-synced directory (iCloud Drive, Google Drive, OneDrive, Dropbox, Syncthing) in **Settings** -> **Folder Sync** to sync session snapshots (`snapshots/`, `index.json`, `index-parts/`) and settings (`config-v2.json`). The budget type and the fixed GB budget stay on each computer. Session snapshots (automatic periodic captures, window-close recovery, pre-restore safety snapshots, and manual saves) are active only when Folder Sync is configured. The automatic snapshot interval is configurable from `1` to `1440` minutes (default `5` minutes). Your device name defaults to and follows the computer's hostname automatically, and can be overridden in Settings.

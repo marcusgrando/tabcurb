@@ -43,6 +43,18 @@ export function buildCompanionInstallCommand(
   return `curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/native-host/install.sh | bash -s -- ${cleanId}`;
 }
 
+export function buildCompanionUninstallCommand(
+  version?: string,
+  userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "",
+): string {
+  const cleanVersion = typeof version === "string" ? version.trim().replace(/^v/, "") : "";
+  const ref = /^\d+\.\d+\.\d+$/.test(cleanVersion) ? `v${cleanVersion}` : "main";
+  if (/Windows/i.test(userAgent)) {
+    return `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/marcusgrando/tabcurb/${ref}/native-host/install.ps1))) -Uninstall`;
+  }
+  return `curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/${ref}/native-host/install.sh | bash -s -- --uninstall`;
+}
+
 export class TimeoutError extends Error {
   constructor(message = "Operation timed out") {
     super(message);

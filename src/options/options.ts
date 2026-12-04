@@ -5,6 +5,7 @@ import {
   REOPEN_OPTIONS_KEY,
   SETUP_PENDING_KEY,
   buildCompanionInstallCommand,
+  buildCompanionUninstallCommand,
   buildQuickUpdateCommand,
   computeMemoryBudgetBytes,
   createAsyncQueue,
@@ -56,9 +57,24 @@ const allowlist = document.getElementById("allowlist") as HTMLTextAreaElement;
 
 const installCmd = document.getElementById("install-cmd") as HTMLElement;
 const btnCopyInstall = document.getElementById("btn-copy-install") as HTMLButtonElement;
+const systemInstallCmdRow = document.getElementById("system-install-cmd-row") as HTMLElement;
+const systemNativeButtons = document.getElementById("system-native-buttons") as HTMLElement;
+const systemNativeHint = document.getElementById("system-native-hint") as HTMLElement;
 const nativeStatus = document.getElementById("native-status") as HTMLElement;
 const btnNativePerm = document.getElementById("btn-native-perm") as HTMLButtonElement;
 const btnNativeTest = document.getElementById("btn-native-test") as HTMLButtonElement;
+const uninstallSummary = document.getElementById("uninstall-summary") as HTMLElement;
+const uninstallActions = document.getElementById("uninstall-actions") as HTMLElement;
+const btnUninstallAll = document.getElementById("btn-uninstall-all") as HTMLButtonElement;
+const uninstallConfirm = document.getElementById("uninstall-confirm") as HTMLElement;
+const uninstallConfirmNote = document.getElementById("uninstall-confirm-note") as HTMLElement;
+const btnUninstallConfirm = document.getElementById("btn-uninstall-confirm") as HTMLButtonElement;
+const btnUninstallCancel = document.getElementById("btn-uninstall-cancel") as HTMLButtonElement;
+const uninstallStatus = document.getElementById("uninstall-status") as HTMLElement;
+const uninstallManualWrap = document.getElementById("uninstall-manual-wrap") as HTMLElement;
+const uninstallCmd = document.getElementById("uninstall-cmd") as HTMLElement;
+const btnCopyUninstall = document.getElementById("btn-copy-uninstall") as HTMLButtonElement;
+const uninstallTerminalStep = document.getElementById("uninstall-terminal-step") as HTMLElement;
 const snapshotsCardEl = document.getElementById("snapshots-card") as HTMLElement;
 const btnSaveSnapshot = document.getElementById("btn-save-snapshot") as HTMLButtonElement;
 const btnClearSnapshots = document.getElementById("btn-clear-snapshots") as HTMLButtonElement;
@@ -88,6 +104,11 @@ const btnSetupDismiss = document.getElementById("btn-setup-dismiss") as HTMLButt
 const setupStepNative = document.getElementById("setup-step-native") as HTMLElement;
 const setupStepHost = document.getElementById("setup-step-host") as HTMLElement;
 const setupStepSync = document.getElementById("setup-step-sync") as HTMLElement;
+const setupNativeGuide = document.getElementById("setup-native-guide") as HTMLElement;
+const setupInstallCmd = document.getElementById("setup-install-cmd") as HTMLElement;
+const btnSetupCopyInstall = document.getElementById("btn-setup-copy-install") as HTMLButtonElement;
+const setupTerminalStep = document.getElementById("setup-terminal-step") as HTMLElement;
+const setupNativeActions = document.getElementById("setup-native-actions") as HTMLElement;
 const setupNativeStatus = document.getElementById("setup-native-status") as HTMLElement;
 const setupHostStatus = document.getElementById("setup-host-status") as HTMLElement;
 const setupSyncStatus = document.getElementById("setup-sync-status") as HTMLElement;
@@ -452,14 +473,151 @@ const UPLOAD_PROTECTION_PERMS: chrome.permissions.Permissions = {
   origins: HTTP_HOST_ORIGINS,
 };
 
+type HostOs = "mac" | "windows" | "linux" | "chromeos";
+
+function detectHostOs(): HostOs {
+  if (/\bCrOS\b/i.test(navigator.userAgent)) return "chromeos";
+  if (/Windows/i.test(navigator.userAgent)) return "windows";
+  if (/Mac/i.test(navigator.userAgent) || /Mac/i.test(navigator.platform)) return "mac";
+  return "linux";
+}
+
+function terminalAppName(os: HostOs): string {
+  return os === "windows" ? "PowerShell" : "Terminal";
+}
+
+function makeEl(tag: "strong" | "kbd", text: string): HTMLElement {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  return el;
+}
+
+function renderCompanionInstructions(os: HostOs): void {
+  const isChromeOs = os === "chromeos";
+  systemInstallCmdRow.classList.toggle("hidden", isChromeOs);
+  systemNativeButtons.classList.toggle("hidden", isChromeOs);
+  uninstallManualWrap.classList.toggle("hidden", isChromeOs);
+
+  if (isChromeOs) {
+    systemNativeHint.textContent =
+      "The Local Companion is available on macOS, Windows, and Linux. ChromeOS manages tab memory under pressure on its own.";
+    return;
+  }
+
+  if (os === "mac") {
+    setupTerminalStep.replaceChildren(
+      "Open ",
+      makeEl("strong", "Terminal"),
+      " (press ",
+      makeEl("kbd", "Cmd+Space"),
+      ", type ",
+      makeEl("strong", "Terminal"),
+      ", and press ",
+      makeEl("kbd", "Return"),
+      "). Paste the command with ",
+      makeEl("kbd", "Cmd+V"),
+      ", press ",
+      makeEl("kbd", "Return"),
+      ", and wait a few seconds until it prints “Registered”.",
+    );
+    uninstallTerminalStep.replaceChildren(
+      "Open ",
+      makeEl("strong", "Terminal"),
+      " (press ",
+      makeEl("kbd", "Cmd+Space"),
+      ", type ",
+      makeEl("strong", "Terminal"),
+      ", and press ",
+      makeEl("kbd", "Return"),
+      "). Paste the command with ",
+      makeEl("kbd", "Cmd+V"),
+      " and press ",
+      makeEl("kbd", "Return"),
+      ". It removes the helper binary, local settings, and browser registrations.",
+    );
+    systemNativeHint.textContent =
+      "Optional helper for exact Chrome RAM limits and Folder Sync. Copy the command below, paste it into Terminal (Cmd+Space, type Terminal), press Return, then click Enable and Test.";
+    return;
+  }
+  if (os === "windows") {
+    setupTerminalStep.replaceChildren(
+      "Open ",
+      makeEl("strong", "PowerShell"),
+      " (open the Start menu, type ",
+      makeEl("strong", "PowerShell"),
+      ", and press ",
+      makeEl("kbd", "Enter"),
+      "). Paste the command with ",
+      makeEl("kbd", "Ctrl+V"),
+      " (or right-click), press ",
+      makeEl("kbd", "Enter"),
+      ", and wait a few seconds until it prints “Registered”.",
+    );
+    uninstallTerminalStep.replaceChildren(
+      "Open ",
+      makeEl("strong", "PowerShell"),
+      " (open the Start menu, type ",
+      makeEl("strong", "PowerShell"),
+      ", and press ",
+      makeEl("kbd", "Enter"),
+      "). Paste the command with ",
+      makeEl("kbd", "Ctrl+V"),
+      " (or right-click) and press ",
+      makeEl("kbd", "Enter"),
+      ". It removes the helper binary, local settings, and browser registrations.",
+    );
+    systemNativeHint.textContent =
+      "Optional helper for exact Chrome RAM limits and Folder Sync. Copy the command below, paste it into PowerShell (Start menu, type PowerShell), press Enter, then click Enable and Test.";
+    return;
+  }
+  setupTerminalStep.replaceChildren(
+    "Open your ",
+    makeEl("strong", "Terminal"),
+    ", paste the command (usually ",
+    makeEl("kbd", "Ctrl+Shift+V"),
+    "), and press ",
+    makeEl("kbd", "Enter"),
+    ". Wait a few seconds until it prints “Registered”.",
+  );
+  uninstallTerminalStep.replaceChildren(
+    "Open your ",
+    makeEl("strong", "Terminal"),
+    ", paste the command (usually ",
+    makeEl("kbd", "Ctrl+Shift+V"),
+    "), and press ",
+    makeEl("kbd", "Enter"),
+    ". It removes the helper binary, local settings, and browser registrations.",
+  );
+  systemNativeHint.textContent =
+    "Optional helper for exact Chrome RAM limits and Folder Sync. Copy the command below, paste it into your Terminal, press Enter, then click Enable and Test.";
+}
+
+function formatNativeConnectError(rawError: string | undefined, retryAction: string): string {
+  const app = terminalAppName(detectHostOs());
+  const lower = (rawError ?? "").toLowerCase();
+  if (lower.includes("not found")) {
+    return `Helper not installed yet. Copy the command above, run it in ${app}, and wait until it prints “Registered”. Then click ${retryAction}.`;
+  }
+  if (lower.includes("forbidden") || lower.includes("not allowed")) {
+    return `The helper is installed, but not linked to this Chrome extension yet. Run the command above in ${app}, then click ${retryAction}.`;
+  }
+  const detail = rawError ? ` (${rawError})` : "";
+  return `Could not connect to the helper${detail}. Run the command above in ${app}, then click ${retryAction}.`;
+}
+
 function buildInstallCommand(extensionId: string): string {
   return buildCompanionInstallCommand(extensionId, chrome.runtime.getManifest().version, navigator.userAgent);
+}
+
+function buildUninstallCommand(): string {
+  return buildCompanionUninstallCommand(chrome.runtime.getManifest().version, navigator.userAgent);
 }
 
 let setupVisible = false;
 let lastSyncStatus: SyncStatus | null = null;
 let lastSyncCandidates: SyncFolderCandidate[] = [];
 let setupNativeError: string | null = null;
+let canUninstallSelf = true;
 
 function setStepDone(stepEl: HTMLElement, stepNumber: string, done: boolean): void {
   stepEl.classList.toggle("done", done);
@@ -471,10 +629,17 @@ function renderSetupCard(): void {
   setupCardEl.classList.toggle("hidden", !setupVisible);
   if (!setupVisible) return;
 
-  const companionReady = hasNativePerm && Boolean(lastSyncStatus?.hostConnected) && !lastSyncStatus?.hostOutdated;
+  const isChromeOs = detectHostOs() === "chromeos";
+  const companionReady = !isChromeOs && hasNativePerm && Boolean(lastSyncStatus?.hostConnected) && !lastSyncStatus?.hostOutdated;
   setStepDone(setupStepNative, "1", companionReady);
-  btnSetupNative.classList.toggle("hidden", companionReady);
-  if (companionReady) {
+  setupNativeGuide.classList.toggle("hidden", companionReady || isChromeOs);
+  setupNativeActions.classList.toggle("hidden", companionReady || isChromeOs);
+  btnSetupNative.classList.toggle("hidden", companionReady || isChromeOs);
+  if (isChromeOs) {
+    setupNativeStatus.textContent =
+      "Not available on ChromeOS. ChromeOS already puts tabs to sleep under memory pressure on its own.";
+    setupNativeStatus.className = "status-text";
+  } else if (companionReady) {
     const versionPart = lastSyncStatus?.hostVersion ? `v${lastSyncStatus.hostVersion}` : "connected";
     const ramPart = lastMemory?.source === "native_host" ? ` · Chrome ${formatGb(lastMemory.usedBytes)}` : "";
     setupNativeStatus.textContent = `Connected (${versionPart}${ramPart}).`;
@@ -486,12 +651,12 @@ function renderSetupCard(): void {
   } else if (lastSyncStatus?.hostOutdated) {
     btnSetupNative.textContent = "Retry";
     setupNativeStatus.textContent =
-      lastSyncStatus.lastError ?? "Installed companion is outdated. Re-run the install command below to upgrade.";
+      `An older version of the helper is installed. Run the command above in ${terminalAppName(detectHostOs())} to update it, then click Retry.`;
     setupNativeStatus.className = "status-text err";
   } else {
     btnSetupNative.textContent = hasNativePerm ? "Test connection" : "Connect";
     setupNativeStatus.textContent = hasNativePerm
-      ? "Permission granted. Click Test connection to verify the companion."
+      ? "Chrome permission is enabled. After running the command above, click Test connection."
       : "";
     setupNativeStatus.className = "status-text";
   }
@@ -536,6 +701,9 @@ function renderSetupCard(): void {
       });
     });
     setupSyncActions.appendChild(pickBtn);
+  } else if (isChromeOs) {
+    setupSyncStatus.textContent = "Folder Sync requires the Local Companion (available on macOS, Windows, and Linux).";
+    setupSyncStatus.className = "status-text";
   } else {
     setupSyncStatus.textContent = "Connect Local Companion in step 1 first.";
     setupSyncStatus.className = "status-text";
@@ -576,6 +744,11 @@ async function refreshPermissionsUI(): Promise<void> {
 }
 
 function renderNativeStatus(): void {
+  if (detectHostOs() === "chromeos") {
+    nativeStatus.textContent = "";
+    nativeStatus.className = "status-text";
+    return;
+  }
   if (!hasNativePerm) {
     nativeStatus.textContent = "Permission is off. TabCurb uses system RAM.";
     nativeStatus.className = "status-text";
@@ -1355,8 +1528,22 @@ async function refreshSnapshotsUI(): Promise<void> {
 }
 
 async function init(): Promise<void> {
-  installCmd.textContent = buildInstallCommand(chrome.runtime.id);
-  setupShortcutEl.textContent = /Mac/i.test(navigator.platform) ? "Option+Shift+K" : "Alt+Shift+K";
+  const hostOs = detectHostOs();
+  const cmd = buildInstallCommand(chrome.runtime.id);
+  installCmd.textContent = cmd;
+  setupInstallCmd.textContent = cmd;
+  uninstallCmd.textContent = buildUninstallCommand();
+  renderCompanionInstructions(hostOs);
+  setupShortcutEl.textContent = hostOs === "mac" ? "Option+Shift+K" : "Alt+Shift+K";
+  try {
+    const selfInfo = await chrome.management?.getSelf?.();
+    if (selfInfo && selfInfo.mayDisable === false) {
+      canUninstallSelf = false;
+    }
+  } catch {
+    canUninstallSelf = true;
+  }
+  renderUninstallSection(hostOs);
   const [storedSetup, status] = await Promise.all([
     chrome.storage.local.get(SETUP_PENDING_KEY),
     chrome.runtime.sendMessage({ type: "get_status", includeTabs: false }) as Promise<StatusPayload>,
@@ -1617,17 +1804,143 @@ chrome.permissions.onRemoved.addListener(() => {
   void refreshPermissionsUI();
 });
 
-btnCopyInstall.addEventListener("click", async () => {
-  const cmd = installCmd.textContent ?? "";
-  if (!cmd) return;
+function bindCopyCommandButton(
+  button: HTMLButtonElement,
+  sourceEl: HTMLElement,
+  defaultLabel: string,
+): void {
+  let resetTimer: ReturnType<typeof setTimeout> | undefined;
+  button.addEventListener("click", async () => {
+    const cmd = sourceEl.textContent ?? "";
+    if (!cmd) return;
+    clearTimeout(resetTimer);
+    try {
+      await navigator.clipboard.writeText(cmd);
+      button.textContent = "Copied";
+      resetTimer = setTimeout(() => {
+        button.textContent = defaultLabel;
+      }, 1500);
+    } catch {
+      button.textContent = "Copy failed";
+    }
+  });
+}
+
+bindCopyCommandButton(btnCopyInstall, installCmd, "Copy");
+bindCopyCommandButton(btnSetupCopyInstall, setupInstallCmd, "Copy command");
+bindCopyCommandButton(btnCopyUninstall, uninstallCmd, "Copy command");
+
+function renderUninstallSection(os: HostOs): void {
+  if (!canUninstallSelf) {
+    uninstallActions.classList.add("hidden");
+    uninstallConfirm.classList.add("hidden");
+    uninstallSummary.textContent =
+      "This extension is managed by your administrator and cannot be removed from here.";
+    return;
+  }
+  uninstallActions.classList.remove("hidden");
+  if (os === "chromeos") {
+    uninstallSummary.replaceChildren(
+      "Click ",
+      makeEl("strong", "Uninstall TabCurb"),
+      " below to remove the Chrome extension and clear its local settings.",
+    );
+  }
+}
+
+btnUninstallAll.addEventListener("click", () => {
+  const os = detectHostOs();
+  const app = terminalAppName(os);
+  const companionConnected = hasNativePerm && Boolean(lastSyncStatus?.hostConnected);
+  const canAutoUninstallHost = companionConnected && Boolean(lastSyncStatus?.supportsUninstall);
+  if (os === "chromeos") {
+    uninstallConfirmNote.textContent =
+      "Remove the TabCurb Chrome extension and its local settings? Your cloud backup folder (if any) will not be touched.";
+  } else if (canAutoUninstallHost) {
+    uninstallConfirmNote.textContent =
+      "Remove the Local Companion, its local settings, and the TabCurb Chrome extension? Your cloud backup folder will not be touched.";
+  } else if (companionConnected) {
+    uninstallConfirmNote.textContent =
+      `Your installed Local Companion is an older version that cannot be removed automatically. Run the command below in ${app} first, or confirm to remove only the Chrome extension now.`;
+  } else {
+    uninstallConfirmNote.textContent =
+      `Remove the TabCurb Chrome extension? If you previously installed the Local Companion on this computer, also run the command below in ${app}.`;
+  }
+  uninstallStatus.textContent = "";
+  uninstallStatus.className = "status-text";
+  uninstallActions.classList.add("hidden");
+  uninstallConfirm.classList.remove("hidden");
+});
+
+btnUninstallCancel.addEventListener("click", () => {
+  uninstallConfirm.classList.add("hidden");
+  uninstallActions.classList.remove("hidden");
+});
+
+btnUninstallConfirm.addEventListener("click", async () => {
+  btnUninstallConfirm.disabled = true;
+  btnUninstallCancel.disabled = true;
+  uninstallStatus.textContent = "Uninstalling TabCurb...";
+  uninstallStatus.className = "status-text";
+  const os = detectHostOs();
+  const app = terminalAppName(os);
+  let removedHost = false;
   try {
-    await navigator.clipboard.writeText(cmd);
-    btnCopyInstall.textContent = "Copied";
-    setTimeout(() => {
-      btnCopyInstall.textContent = "Copy";
-    }, 1500);
-  } catch {
-    btnCopyInstall.textContent = "Copy failed";
+    if (os !== "chromeos" && hasNativePerm && lastSyncStatus?.hostConnected && lastSyncStatus?.supportsUninstall) {
+      const hostRes = (await chrome.runtime.sendMessage({ type: "uninstall_native_host" })) as {
+        ok?: boolean;
+        unsupported?: boolean;
+        warnings?: string[];
+        error?: string;
+      };
+      if (!hostRes?.ok) {
+        uninstallStatus.textContent = hostRes?.unsupported
+          ? `Your installed Local Companion does not support automatic removal yet. Run the uninstall command below in ${app}, then remove TabCurb in chrome://extensions.`
+          : `Could not remove the Local Companion automatically (${hostRes?.error ?? "unknown error"}). Run the uninstall command below in ${app}, then try again.`;
+        uninstallStatus.className = "status-text err";
+        uninstallConfirm.classList.add("hidden");
+        uninstallActions.classList.remove("hidden");
+        return;
+      }
+      if (Array.isArray(hostRes.warnings) && hostRes.warnings.length > 0) {
+        uninstallStatus.textContent =
+          `Some Local Companion files could not be removed (${hostRes.warnings[0]}). Run the uninstall command below in ${app} to finish cleanup.`;
+        uninstallStatus.className = "status-text err";
+        uninstallConfirm.classList.add("hidden");
+        uninstallActions.classList.remove("hidden");
+        return;
+      }
+      removedHost = true;
+    }
+
+    try {
+      await chrome.storage.local.clear();
+    } catch {
+      // Chrome also clears extension storage on uninstall.
+    }
+
+    if (typeof chrome.management?.uninstallSelf !== "function") {
+      uninstallStatus.textContent = removedHost
+        ? "Local Companion removed. Open chrome://extensions and click Remove on TabCurb to finish."
+        : "Open chrome://extensions and click Remove on TabCurb to uninstall the extension.";
+      uninstallStatus.className = "status-text ok";
+      uninstallConfirm.classList.add("hidden");
+      uninstallActions.classList.remove("hidden");
+      return;
+    }
+
+    await chrome.management.uninstallSelf({ showConfirmDialog: false });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    uninstallStatus.textContent = removedHost
+      ? `Local Companion removed, but Chrome could not remove the extension (${detail}). Open chrome://extensions and click Remove on TabCurb.`
+      : `Could not remove the extension automatically (${detail}). Open chrome://extensions and click Remove on TabCurb.`;
+    uninstallStatus.className = "status-text err";
+    uninstallConfirm.classList.add("hidden");
+    uninstallActions.classList.remove("hidden");
+  } finally {
+    btnUninstallConfirm.disabled = false;
+    btnUninstallCancel.disabled = false;
   }
 });
 
@@ -1680,7 +1993,7 @@ btnNativeTest.addEventListener("click", async () => {
     nativeStatus.className = "status-text ok";
     await Promise.all([refreshMemoryMode(), refreshSyncAndSnapshotsUI()]);
   } else {
-    nativeStatus.textContent = `Unavailable: ${resp?.error ?? "unknown error"}`;
+    nativeStatus.textContent = formatNativeConnectError(resp?.error, "Test");
     nativeStatus.className = "status-text err";
   }
 });
@@ -1712,7 +2025,7 @@ btnSetupNative.addEventListener("click", async () => {
     const alreadyGranted = await chrome.permissions.contains({ permissions: ["nativeMessaging"] });
     const granted = alreadyGranted || (await chrome.permissions.request({ permissions: ["nativeMessaging"] }));
     if (!granted) {
-      setupNativeError = "Permission was not granted. You can enable it anytime below.";
+      setupNativeError = "Chrome permission was not granted. You can try again anytime, or skip this step.";
       renderSetupCard();
       return;
     }
@@ -1727,7 +2040,7 @@ btnSetupNative.addEventListener("click", async () => {
       return;
     }
     if (!resp?.ok) {
-      setupNativeError = `Companion not found (${resp?.error ?? "unknown error"}). Run the Quick Install command or the command under System.`;
+      setupNativeError = formatNativeConnectError(resp?.error, "Retry");
     }
     await Promise.all([refreshMemoryMode(), refreshPermissionsUI(), refreshSyncAndSnapshotsUI()]);
   } finally {

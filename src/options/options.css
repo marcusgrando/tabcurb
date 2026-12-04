@@ -107,7 +107,8 @@ textarea { display: block; resize: vertical; }
 .cap-row + .cap-row { border-top: 1px solid var(--line); }
 .cap-row:last-child { padding-bottom: 0; }
 .cap-row > div:first-child, .snapshot-row > div:first-child { min-width: 0; overflow-wrap: anywhere; }
-.cap-row strong { font-size: 16px; letter-spacing: -.02em; }
+.cap-row-stack > div:first-child { flex: 1; }
+.cap-row > div > strong { font-size: 16px; letter-spacing: -.02em; }
 .cap-row .hint { margin-bottom: 8px; }
 .cap-buttons, .snapshot-actions, .restore-prompt, .sync-candidates {
   display: flex;
@@ -118,6 +119,7 @@ textarea { display: block; resize: vertical; }
 .cap-buttons { flex-shrink: 0; }
 button.small, .chip-btn { padding: 6px 10px; font-size: 13px; }
 .install-cmd-row { align-items: flex-start; padding: 9px; margin-bottom: 8px; border-radius: 6px; background: var(--canvas); }
+.install-cmd-row button { flex-shrink: 0; }
 code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; font: 12px/1.5 ui-monospace, monospace; }
 .section-head, .inline-row, .snapshot-row { flex-wrap: wrap; }
 .inline-row input { flex: 1 1 175px; }
@@ -256,9 +258,80 @@ code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; font: 1
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.setup-step-body strong { font-size: 15px; letter-spacing: -.015em; }
+.setup-step-body > strong { font-size: 15px; letter-spacing: -.015em; }
 .setup-step-body .hint { margin: 3px 0 8px; }
+.setup-guide {
+  margin: 10px 0 12px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+}
+.setup-guide-why {
+  margin-bottom: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.setup-substeps {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+}
+.setup-substeps li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.setup-substeps strong { font-size: inherit; letter-spacing: normal; }
+.setup-substeps .install-cmd-row {
+  margin: 6px 0 2px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.setup-native-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+#setup-native-status:not(:empty), #uninstall-status:not(:empty) { margin-top: 8px; }
 #setup-sync-actions:not(:empty) { margin-top: 8px; }
+.uninstall-manual {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.uninstall-manual-title {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+button.danger-btn {
+  background: #b4232a;
+  color: #fff;
+  border-color: transparent;
+}
+button.danger-btn:hover {
+  background: #941c22;
+  color: #fff;
+}
+button.secondary.danger-btn {
+  background: var(--surface);
+  color: var(--danger);
+  border-color: var(--danger);
+}
+button.secondary.danger-btn:hover {
+  background: var(--surface);
+  color: var(--danger);
+  border-color: var(--danger);
+  opacity: .85;
+}
+@media (prefers-color-scheme: dark) {
+  button.danger-btn:not(.secondary) { background: #c9363c; }
+  button.danger-btn:not(.secondary):hover { background: #d9464c; }
+}
 .setup-tip {
   margin-top: 12px;
   padding-top: 12px;
@@ -266,14 +339,16 @@ code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; font: 1
   color: var(--muted);
   font-size: 13px;
 }
-.setup-tip kbd {
+kbd {
   font: 12px/1.4 ui-monospace, monospace;
   padding: 1px 5px;
   border-radius: 4px;
   border: 1px solid var(--line);
   background: var(--canvas);
   color: var(--ink);
+  white-space: nowrap;
 }
+.setup-guide kbd { background: var(--surface); }
 @media (max-width: 800px) {
   body { display: block; }
   .sidebar { position: static; height: auto; padding: 16px 20px; }
@@ -292,4 +367,7 @@ code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; font: 1
   #memory input[type="number"] { width: 65px; }
   .cap-row { flex-direction: column; gap: 8px; }
   .setup-step { flex-wrap: wrap; gap: 10px; }
+  .setup-guide { padding: 10px 12px; }
+  .install-cmd-row { flex-direction: column; align-items: stretch; }
+  .install-cmd-row button { align-self: flex-start; }
 }

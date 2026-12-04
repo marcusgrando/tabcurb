@@ -37,6 +37,7 @@ function Confirm-YesNo([string]$Question) {
 }
 
 $AppDir = Join-Path $env:LOCALAPPDATA "TabCurb"
+$ConfigDir = Join-Path $env:APPDATA "TabCurb"
 $ExtDir = Join-Path $AppDir "extension"
 $BinPath = Join-Path $AppDir "tabcurb-host.exe"
 $ManifestPath = Join-Path $AppDir "com.tabcurb.host.json"
@@ -47,6 +48,24 @@ $RegistryKeys = @(
     "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.tabcurb.host"
 )
 
+function Find-ChromiumBrowser {
+    $Bases = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $Specs = @(
+        @{ Name = "Google Chrome"; RelPath = "Google\Chrome\Application\chrome.exe" },
+        @{ Name = "Brave"; RelPath = "BraveSoftware\Brave-Browser\Application\brave.exe" },
+        @{ Name = "Chromium"; RelPath = "Chromium\Application\chrome.exe" }
+    )
+    foreach ($Spec in $Specs) {
+        foreach ($Base in $Bases) {
+            $Candidate = Join-Path $Base $Spec.RelPath
+            if (Test-Path $Candidate) {
+                return @{ Name = $Spec.Name; Path = $Candidate }
+            }
+        }
+    }
+    return $null
+}
+
 if ($Uninstall) {
     foreach ($Key in $RegistryKeys) {
         if (Test-Path $Key) {
@@ -56,9 +75,19 @@ if ($Uninstall) {
     if (Test-Path $AppDir) {
         Remove-Item -Path $AppDir -Recurse -Force
     }
+    if (Test-Path $ConfigDir) {
+        Remove-Item -Path $ConfigDir -Recurse -Force
+    }
     Write-Host "TabCurb removed." -ForegroundColor Green
-    Write-Host "Removed $AppDir and registry entries."
-    Write-Host "If TabCurb is still listed in chrome://extensions, click Remove there."
+    Write-Host "Removed TabCurb files, local settings, and registry entries."
+    Write-Host "Your cloud backup folder (if Folder Sync was enabled) was left untouched."
+    $Browser = if ($Interactive) { Find-ChromiumBrowser } else { $null }
+    if ($Browser) {
+        Start-Process -FilePath $Browser.Path -ArgumentList "chrome://extensions"
+        Write-Host "Opened $($Browser.Name) at chrome://extensions. Click Remove on TabCurb to finish removing the extension."
+    } else {
+        Write-Host "Open chrome://extensions in Chrome and click Remove on TabCurb to finish removing the extension."
+    }
     exit 0
 }
 
@@ -105,24 +134,6 @@ function Get-ChromeExtensionId([string]$FolderPath) {
         $Chars[$i * 2 + 1] = [char]([int][char]'a' + ($b -band 0x0F))
     }
     return -join $Chars
-}
-
-function Find-ChromiumBrowser {
-    $Bases = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    $Specs = @(
-        @{ Name = "Google Chrome"; RelPath = "Google\Chrome\Application\chrome.exe" },
-        @{ Name = "Brave"; RelPath = "BraveSoftware\Brave-Browser\Application\brave.exe" },
-        @{ Name = "Chromium"; RelPath = "Chromium\Application\chrome.exe" }
-    )
-    foreach ($Spec in $Specs) {
-        foreach ($Base in $Bases) {
-            $Candidate = Join-Path $Base $Spec.RelPath
-            if (Test-Path $Candidate) {
-                return @{ Name = $Spec.Name; Path = $Candidate }
-            }
-        }
-    }
-    return $null
 }
 
 New-Item -ItemType Directory -Force -Path $AppDir | Out-Null

@@ -5,6 +5,8 @@ REPO="${TABCURB_REPO:-marcusgrando/tabcurb}"
 VERSION="${TABCURB_VERSION:-latest}"
 FROM_SOURCE=0
 RUN_TEST=0
+UNINSTALL=0
+NON_INTERACTIVE=0
 EXT_ID=""
 
 while [ $# -gt 0 ]; do
@@ -17,9 +19,19 @@ while [ $# -gt 0 ]; do
       RUN_TEST=1
       shift
       ;;
+    --uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    -y|--yes|--non-interactive)
+      NON_INTERACTIVE=1
+      shift
+      ;;
     -h|--help)
       echo "Usage: $0 [--from-source] [--test] <chrome-extension-id>"
+      echo "       $0 --uninstall [--yes]"
       echo "Downloads and verifies the prebuilt tabcurb-host binary from GitHub Releases (or builds locally with --from-source)."
+      echo "Use --uninstall to remove the Local Companion binary, local settings, and browser registrations."
       exit 0
       ;;
     *)
@@ -29,8 +41,99 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+INTERACTIVE=0
+if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 1 ] && [ -r /dev/tty ]; then
+  INTERACTIVE=1
+fi
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+case "$OS" in
+  Darwin)
+    PLATFORM="darwin"
+    HOST_DIRS=(
+      "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+      "$HOME/Library/Application Support/Chromium/NativeMessagingHosts"
+      "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+    )
+    ;;
+  Linux)
+    PLATFORM="linux"
+    HOST_DIRS=(
+      "$HOME/.config/google-chrome/NativeMessagingHosts"
+      "$HOME/.config/chromium/NativeMessagingHosts"
+      "$HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+    )
+    ;;
+  *)
+    echo "Error: unsupported OS '$OS'. On Windows, use native-host/install.ps1." >&2
+    exit 1
+    ;;
+esac
+
+detect_browser() {
+  DETECTED_BROWSER_NAME=""
+  DETECTED_BROWSER_TARGET=""
+  if [ "$PLATFORM" = "darwin" ]; then
+    local app
+    for app in "Google Chrome" "Brave Browser" "Chromium"; do
+      if [ -d "/Applications/${app}.app" ] || [ -d "$HOME/Applications/${app}.app" ]; then
+        DETECTED_BROWSER_NAME="$app"
+        DETECTED_BROWSER_TARGET="$app"
+        return 0
+      fi
+    done
+  else
+    local bin
+    for bin in google-chrome google-chrome-stable brave-browser chromium chromium-browser; do
+      if command -v "$bin" >/dev/null 2>&1; then
+        DETECTED_BROWSER_NAME="$bin"
+        DETECTED_BROWSER_TARGET="$bin"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+open_browser_extensions() {
+  if [ -z "$DETECTED_BROWSER_TARGET" ]; then
+    return 1
+  fi
+  if [ "$PLATFORM" = "darwin" ]; then
+    open -a "$DETECTED_BROWSER_TARGET" "chrome://extensions" >/dev/null 2>&1 || return 1
+  else
+    "$DETECTED_BROWSER_TARGET" "chrome://extensions" >/dev/null 2>&1 &
+  fi
+  return 0
+}
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  for DIR in "${HOST_DIRS[@]}"; do
+    rm -f "$DIR/com.tabcurb.host.json" "$DIR/com.tabcurb.host.json.lock"
+  done
+  rm -f "$HOME/.local/bin/tabcurb-host"
+  if [ "$PLATFORM" = "darwin" ]; then
+    rm -rf "$HOME/Library/Application Support/TabCurb"
+  else
+    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/tabcurb"
+    rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/tabcurb"
+  fi
+  echo "TabCurb Local Companion removed."
+  echo "Removed companion binary, local settings, and browser registrations."
+  echo "Your cloud backup folder (if Folder Sync was enabled) was left untouched."
+  if [ "$INTERACTIVE" -eq 1 ] && detect_browser && open_browser_extensions; then
+    echo "Opened $DETECTED_BROWSER_NAME at chrome://extensions. Click Remove on TabCurb to finish removing the extension."
+  else
+    echo "Open chrome://extensions in Chrome and click Remove on TabCurb to finish removing the extension."
+  fi
+  exit 0
+fi
+
 if [ -z "$EXT_ID" ]; then
   echo "Usage: $0 [--from-source] [--test] <chrome-extension-id>" >&2
+  echo "       $0 --uninstall [--yes]" >&2
   echo "Copy the full 32-character Extension ID from chrome://extensions or the TabCurb Settings page." >&2
   exit 1
 fi
@@ -49,18 +152,6 @@ SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
-
-OS="$(uname -s)"
-ARCH="$(uname -m)"
-
-case "$OS" in
-  Darwin) PLATFORM="darwin" ;;
-  Linux)  PLATFORM="linux" ;;
-  *)
-    echo "Error: unsupported OS '$OS'. On Windows, use native-host/install.ps1." >&2
-    exit 1
-    ;;
-esac
 
 case "$ARCH" in
   arm64|aarch64) ARCH_NAME="arm64" ;;
@@ -161,20 +252,6 @@ else
   download_prebuilt
 fi
 
-if [ "$PLATFORM" = "darwin" ]; then
-  HOST_DIRS=(
-    "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
-    "$HOME/Library/Application Support/Chromium/NativeMessagingHosts"
-    "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
-  )
-else
-  HOST_DIRS=(
-    "$HOME/.config/google-chrome/NativeMessagingHosts"
-    "$HOME/.config/chromium/NativeMessagingHosts"
-    "$HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
-  )
-fi
-
 write_native_manifest() {
   local manifest_file="$1"
   local raw_bin="$2"
@@ -225,3 +302,6 @@ if [ "$RUN_TEST" -eq 1 ]; then
   echo "Self-test (--once):"
   "$BIN_PATH" --once
 fi
+
+echo ""
+echo "Local Companion installed. Return to TabCurb Settings in Chrome and click Connect."

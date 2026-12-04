@@ -5,6 +5,15 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_cws:
+        description: "Upload and submit extension ZIP to the Chrome Web Store"
+        type: boolean
+        default: false
+      cws_skip_publish:
+        description: "Upload draft to Chrome Web Store without submitting for review"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +25,29 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       - run: bun install --frozen-lockfile
+      - name: Verify release tag matches manifest, package, and companion versions
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          bun -e '
+            const manifest = await Bun.file("manifest.json").json();
+            const pkg = await Bun.file("package.json").json();
+            const cargo = await Bun.file("native-host/Cargo.toml").text();
+            const cargoMatch = /^version\s*=\s*"([^"]+)"/m.exec(cargo);
+            const cargoVer = cargoMatch?.[1] ?? "";
+            const expectedTag = `v${manifest.version}`;
+            if (!/^\d+\.\d+\.\d+$/.test(manifest.version)) {
+              console.error(`Invalid manifest.json version: ${manifest.version}`);
+              process.exit(1);
+            }
+            if (pkg.version !== manifest.version || cargoVer !== manifest.version) {
+              console.error(`Version mismatch: manifest=${manifest.version}, package=${pkg.version}, cargo=${cargoVer}`);
+              process.exit(1);
+            }
+            if (process.env.GITHUB_REF_NAME !== expectedTag) {
+              console.error(`Tag ${process.env.GITHUB_REF_NAME} does not match manifest.json version ${expectedTag}.`);
+              process.exit(1);
+            }
+          '
       - run: bun run typecheck
       - run: bun test
       - run: bun run package
@@ -28,13 +60,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install musl and arm64 cross-linker
-        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+      - name: Install musl and arm64 cross-compilers
+        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu clang
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
       - env:
           RUSTFLAGS: "-D warnings"
+          TABCURB_UPDATE_REPO: ${{ github.repository }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: clang
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
         run: |
           cargo build --release --target x86_64-unknown-linux-musl --manifest-path native-host/Cargo.toml
@@ -57,6 +92,7 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - env:
           RUSTFLAGS: "-D warnings"
+          TABCURB_UPDATE_REPO: ${{ github.repository }}
         run: |
           cargo build --release --target aarch64-apple-darwin --manifest-path native-host/Cargo.toml
           cargo build --release --target x86_64-apple-darwin --manifest-path native-host/Cargo.toml
@@ -79,6 +115,7 @@ jobs:
       - shell: bash
         env:
           RUSTFLAGS: "-D warnings"
+          TABCURB_UPDATE_REPO: ${{ github.repository }}
         run: |
           cargo build --release --target x86_64-pc-windows-msvc --manifest-path native-host/Cargo.toml
           cargo build --release --target aarch64-pc-windows-msvc --manifest-path native-host/Cargo.toml
@@ -96,7 +133,7 @@ jobs:
 
   publish-release:
     needs: [build-extension, build-host-linux, build-host-macos, build-host-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -117,3 +154,91 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "TabCurb ${GITHUB_REF_NAME}" \
             --generate-notes
+
+  publish-chrome-web-store:
+    needs: [build-extension, publish-release]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.build-extension.result == 'success' &&
+        (
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.publish-release.result == 'success') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_cws == true)
+        )
+      }}
+    concurrency:
+      group: chrome-web-store-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: extension-zip
+          path: dist
+      - name: Verify matching tag and companion release before CWS submission
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_cws == true && inputs.cws_skip_publish != true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(bun -e 'const m = await Bun.file("manifest.json").json(); console.log(m.version);')"
+          TAG="v${VERSION}"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_NAME}" != "${TAG}" ]; then
+            echo "Error: pushed tag '${GITHUB_REF_NAME}' does not match manifest.json version '${TAG}'; refusing to submit to Chrome Web Store." >&2
+            exit 1
+          fi
+          echo "Verifying published GitHub Release and companion installers for ${TAG}..."
+          RELEASE_JSON="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft,isPrerelease,assets)"
+          bun -e '
+            const rel = JSON.parse(process.argv[1]);
+            if (rel.isDraft || rel.isPrerelease) {
+              console.error("Release must be published (not draft or prerelease) before submitting to CWS.");
+              process.exit(1);
+            }
+            const names = new Set((rel.assets ?? []).map((a) => a.name));
+            const required = [
+              "SHA256SUMS.txt",
+              "tabcurb-extension.zip",
+              "tabcurb-host-linux-x86_64",
+              "tabcurb-host-linux-arm64",
+              "tabcurb-host-darwin-arm64",
+              "tabcurb-host-darwin-x86_64",
+              "tabcurb-host-windows-x86_64.exe",
+              "tabcurb-host-windows-arm64.exe",
+              "tabcurb-host-windows-x86.exe",
+            ];
+            const missing = required.filter((name) => !names.has(name));
+            if (missing.length > 0) {
+              console.error(`Missing release assets on ${process.argv[2]}: ${missing.join(", ")}`);
+              process.exit(1);
+            }
+          ' "${RELEASE_JSON}" "${TAG}"
+          gh api "repos/${GITHUB_REPOSITORY}/contents/native-host/install.sh?ref=${TAG}" >/dev/null
+          gh api "repos/${GITHUB_REPOSITORY}/contents/native-host/install.ps1?ref=${TAG}" >/dev/null
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "Downloading verified tabcurb-extension.zip from GitHub Release ${TAG}..."
+            rm -rf dist && mkdir -p dist
+            gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              -p "tabcurb-extension.zip" -p "SHA256SUMS.txt" --dir dist --clobber
+            SUM_LINE="$(grep -iE '^[0-9a-f]{64}[[:space:]]+\*?tabcurb-extension\.zip$' dist/SHA256SUMS.txt | head -n 1)"
+            if [ -z "${SUM_LINE}" ]; then
+              echo "Error: tabcurb-extension.zip checksum not found in SHA256SUMS.txt." >&2
+              exit 1
+            fi
+            (cd dist && printf '%s\n' "${SUM_LINE}" | sha256sum -c -)
+          fi
+      - name: Upload and submit to Chrome Web Store
+        env:
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_SKIP_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.cws_skip_publish == true }}
+        run: |
+          ARGS=(--zip dist/tabcurb-extension.zip --allow-unconfigured)
+          if [ "$CWS_SKIP_PUBLISH" = "true" ]; then
+            ARGS+=(--skip-publish)
+          fi
+          bun run scripts/publish-cws.ts "${ARGS[@]}"

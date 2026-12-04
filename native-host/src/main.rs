@@ -1,4 +1,5 @@
 mod sync;
+mod updater;
 
 use serde::Deserialize;
 use serde_json::json;
@@ -13,6 +14,15 @@ use std::path::Path;
 const MAX_MESSAGE_LEN: usize = 2 * 1024 * 1024;
 const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Native messaging protocol contract:
+/// `tabcurb-host` self-updates independently of the Chrome extension, and Chrome Web Store updates
+/// the extension independently of the host. Every change here MUST remain strictly backward- and
+/// forward-compatible:
+/// - Never remove, rename, or change the meaning of existing `cmd` names, request fields, response
+///   fields, or `capabilities` entries.
+/// - Every new request field must be optional (`#[serde(default)]`).
+/// - Every new response field or capability must be purely additive.
+/// - Keep `--version` (`tabcurb-host <major>.<minor>.<patch>`) and `--once` stable.
 #[derive(Debug, Deserialize)]
 struct NativeRequest {
     cmd: String,
@@ -132,6 +142,25 @@ struct MemoryReport {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("tabcurb-host {HOST_VERSION}");
+        return;
+    }
+    if args.iter().any(|a| a == "--self-update") {
+        updater::run_self_update(HOST_VERSION);
+        return;
+    }
+    if args.iter().any(|a| a == "--apply-update") {
+        updater::run_apply_update(&args, HOST_VERSION);
+        return;
+    }
+    if args.iter().any(|a| a == "--write-manifest") {
+        if let Err(err) = run_write_manifest(&args) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--once") {
         match collect_memory_report() {
             Ok(report) => println!("{}", self_test_json(&report)),
@@ -143,23 +172,190 @@ fn main() {
         return;
     }
 
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
+    let mut handled_any = false;
+    {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut reader = stdin.lock();
+        let mut writer = stdout.lock();
 
-    while let Some(msg) = match read_native_message(&mut reader) {
-        Ok(m) => m,
-        Err(err) => {
-            let _ = write_native_message(&mut writer, &format_error_json(&err));
-            return;
-        }
-    } {
-        let response = handle_request(&msg);
-        if write_native_message(&mut writer, &response).is_err() {
-            return;
+        while let Some(msg) = match read_native_message(&mut reader) {
+            Ok(m) => m,
+            Err(err) => {
+                let _ = write_native_message(&mut writer, &format_error_json(&err));
+                return;
+            }
+        } {
+            let response = handle_request(&msg);
+            if write_native_message(&mut writer, &response).is_err() {
+                return;
+            }
+            handled_any = true;
         }
     }
+
+    if handled_any {
+        updater::maybe_schedule_self_update();
+    }
+}
+
+fn is_valid_extension_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+fn is_valid_extension_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("chrome-extension://") else {
+        return false;
+    };
+    let id = rest
+        .strip_suffix("/*")
+        .or_else(|| rest.strip_suffix('/'));
+    id.is_some_and(is_valid_extension_id)
+}
+
+fn origin_matches_extension_id(origin: &str, ext_id: &str) -> bool {
+    origin
+        .strip_prefix("chrome-extension://")
+        .and_then(|rest| rest.strip_suffix("/*").or_else(|| rest.strip_suffix('/')))
+        == Some(ext_id)
+}
+
+fn merge_allowed_origins(
+    existing_manifest_json: Option<&str>,
+    new_ext_id: &str,
+) -> Result<Vec<String>, String> {
+    if !is_valid_extension_id(new_ext_id) {
+        return Err(format!("invalid Chrome extension ID '{new_ext_id}'"));
+    }
+    let new_origin = format!("chrome-extension://{new_ext_id}/");
+    let mut merged: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut new_id_already_authorized = false;
+
+    if let Some(raw) = existing_manifest_json {
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let parsed: serde_json::Value = serde_json::from_str(clean)
+            .map_err(|e| format!("cannot parse existing native host manifest (left unchanged): {e}"))?;
+        let origins = parsed
+            .as_object()
+            .and_then(|obj| obj.get("allowed_origins"))
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                "existing native host manifest is missing an allowed_origins array (left unchanged)"
+                    .to_string()
+            })?;
+        for entry in origins {
+            let Some(s) = entry.as_str() else {
+                return Err(
+                    "existing native host manifest contains a non-string allowed_origins entry (left unchanged)"
+                        .to_string(),
+                );
+            };
+            if !is_valid_extension_origin(s) {
+                return Err(format!(
+                    "existing native host manifest contains unsupported allowed_origins entry '{s}' (left unchanged)"
+                ));
+            }
+            if origin_matches_extension_id(s, new_ext_id) {
+                new_id_already_authorized = true;
+            }
+            if seen.insert(s.to_string()) {
+                merged.push(s.to_string());
+            }
+        }
+    }
+    if !new_id_already_authorized {
+        merged.push(new_origin);
+    }
+    Ok(merged)
+}
+
+fn write_native_host_manifest(
+    manifest_path: &std::path::Path,
+    bin_path: &str,
+    new_ext_id: &str,
+) -> Result<(), String> {
+    let parent = manifest_path
+        .parent()
+        .ok_or_else(|| "manifest path has no parent directory".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("create manifest dir: {e}"))?;
+
+    // Serialize concurrent read-merge-replace operations on the same manifest path.
+    let mut lock_name = manifest_path
+        .file_name()
+        .ok_or_else(|| "manifest path has no file name".to_string())?
+        .to_os_string();
+    lock_name.push(".lock");
+    let lock_path = parent.join(lock_name);
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open manifest lock: {e}"))?;
+    lock_file
+        .lock()
+        .map_err(|e| format!("lock manifest: {e}"))?;
+
+    let existing = match std::fs::read_to_string(manifest_path) {
+        Ok(content) => Some(content),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "cannot read existing native host manifest (left unchanged): {err}"
+            ))
+        }
+    };
+    let allowed_origins = merge_allowed_origins(existing.as_deref(), new_ext_id)?;
+    let payload = json!({
+        "name": "com.tabcurb.host",
+        "description": "TabCurb exact Chrome memory reporter",
+        "path": bin_path,
+        "type": "stdio",
+        "allowed_origins": allowed_origins,
+    });
+    let serialized = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("serialize native host manifest: {e}"))?
+        + "\n";
+    let tmp = parent.join(format!(
+        ".tmp.{}.{}.com.tabcurb.host.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("create temp manifest: {e}"))?;
+    if let Err(err) = file
+        .write_all(serialized.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write temp manifest: {err}"));
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp, manifest_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("replace manifest: {err}"));
+    }
+    drop(lock_file);
+    Ok(())
+}
+
+fn run_write_manifest(args: &[String]) -> Result<(), String> {
+    let pos = args
+        .iter()
+        .position(|a| a == "--write-manifest")
+        .ok_or("missing --write-manifest")?;
+    let manifest_path = args.get(pos + 1).ok_or("missing manifest path")?;
+    let bin_path = args.get(pos + 2).ok_or("missing binary path")?;
+    let ext_id = args.get(pos + 3).ok_or("missing extension ID")?;
+    write_native_host_manifest(std::path::Path::new(manifest_path), bin_path, ext_id)
 }
 
 fn handle_request(payload: &str) -> String {
@@ -1497,6 +1693,148 @@ mod tests {
             Some(7)
         );
         assert_eq!(parse_proc_stat_ppid("garbage"), None);
+    }
+
+    #[test]
+    fn merges_native_host_manifest_allowed_origins_via_json_parser() {
+        let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let id_c = "cccccccccccccccccccccccccccccccc";
+        let id_d = "dddddddddddddddddddddddddddddddd";
+
+        // Preserves JSON-escaped slashes and Chromium /* suffix patterns in allowed_origins,
+        // and ignores origins mentioned only in description.
+        let existing = format!(
+            r#"{{
+  "name": "com.tabcurb.host",
+  "description": "Not an origin: chrome-extension://{id_c}/",
+  "path": "/old/path",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension:\/\/{id_a}\/",
+    "chrome-extension://{id_a}/",
+    "chrome-extension://{id_d}/*"
+  ]
+}}"#
+        );
+
+        let merged = merge_allowed_origins(Some(&existing), id_b).unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                format!("chrome-extension://{id_a}/"),
+                format!("chrome-extension://{id_d}/*"),
+                format!("chrome-extension://{id_b}/"),
+            ]
+        );
+
+        // Unsupported entries in allowed_origins fail closed instead of being silently dropped.
+        let unsupported = r#"{"allowed_origins":["chrome-extension://invalid-id/"]}"#;
+        assert!(merge_allowed_origins(Some(unsupported), id_b).is_err());
+
+        // End-to-end atomic manifest file write preserves existing valid origins.
+        let dir = env::temp_dir().join(format!("tabcurb-manifest-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("com.tabcurb.host.json");
+        std::fs::write(&path, &existing).unwrap();
+        write_native_host_manifest(&path, "/new/tabcurb-host", id_b).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["path"], json!("/new/tabcurb-host"));
+        assert_eq!(
+            written["allowed_origins"],
+            json!([
+                format!("chrome-extension://{id_a}/"),
+                format!("chrome-extension://{id_d}/*"),
+                format!("chrome-extension://{id_b}/"),
+            ])
+        );
+
+        // Concurrent writers must serialize via the lockfile and keep every registered ID.
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let t1 = std::thread::spawn(move || {
+            write_native_host_manifest(&p1, "/new/tabcurb-host", id_c).unwrap();
+        });
+        let id_e = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let t2 = std::thread::spawn(move || {
+            write_native_host_manifest(&p2, "/new/tabcurb-host", id_e).unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let after_concurrent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let list = after_concurrent["allowed_origins"].as_array().unwrap();
+        for expected in [
+            format!("chrome-extension://{id_a}/"),
+            format!("chrome-extension://{id_b}/"),
+            format!("chrome-extension://{id_c}/"),
+            format!("chrome-extension://{id_d}/*"),
+            format!("chrome-extension://{id_e}/"),
+        ] {
+            assert!(
+                list.iter().any(|v| v.as_str() == Some(expected.as_str())),
+                "missing {expected} after concurrent writes: {list:?}"
+            );
+        }
+
+        // UTF-8 BOM manifests merge cleanly without losing existing origins.
+        let with_bom = format!("\u{feff}{existing}");
+        std::fs::write(&path, &with_bom).unwrap();
+        write_native_host_manifest(&path, "/new/tabcurb-host", id_b).unwrap();
+        let written_bom: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written_bom["allowed_origins"],
+            json!([
+                format!("chrome-extension://{id_a}/"),
+                format!("chrome-extension://{id_d}/*"),
+                format!("chrome-extension://{id_b}/"),
+            ])
+        );
+
+        // Unparseable existing manifests (such as JSON with comments) fail closed and stay untouched.
+        let commented = format!(
+            "// user comment\n{{\"allowed_origins\":[\"chrome-extension://{id_a}/\"]}}\n"
+        );
+        std::fs::write(&path, &commented).unwrap();
+        assert!(write_native_host_manifest(&path, "/new/tabcurb-host", id_b).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), commented);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protocol_stays_backward_compatible_for_self_updating_host() {
+        assert!(updater::parse_semver(HOST_VERSION).is_some());
+
+        // Older extensions send bare commands without newer optional fields, and newer extensions
+        // may send unknown fields that an older host must ignore.
+        let ping_raw = handle_request(r#"{"cmd":"ping","futureField":123}"#);
+        let ping: serde_json::Value = serde_json::from_str(&ping_raw).unwrap();
+        assert_eq!(ping["ok"], json!(true));
+        assert_eq!(ping["version"], json!(HOST_VERSION));
+        let caps = ping["capabilities"].as_array().unwrap();
+        for required in [
+            "chrome_memory",
+            "tab_memory",
+            "memory_breakdown",
+            "folder_sync",
+            "expected_dir",
+            "manage_devices",
+        ] {
+            assert!(
+                caps.iter().any(|c| c.as_str() == Some(required)),
+                "missing required capability {required}"
+            );
+        }
+
+        let sync_raw = handle_request(r#"{"cmd":"sync_get_status"}"#);
+        let sync: serde_json::Value = serde_json::from_str(&sync_raw).unwrap();
+        assert_eq!(sync["ok"], json!(true));
+        assert_eq!(sync["version"], json!(HOST_VERSION));
+        assert!(sync["capabilities"].is_array());
     }
 
     #[cfg(target_os = "macos")]

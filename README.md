@@ -64,16 +64,18 @@ When the installer finishes, press **Enter** to open Chrome at `chrome://extensi
   Then click **Remove** on the TabCurb card in `chrome://extensions`.
 - **Manual ZIP (extension only, no Local Companion):** Download `tabcurb-extension.zip` from the [latest GitHub Release](https://github.com/marcusgrando/tabcurb/releases/latest), unzip to a permanent folder, and load via `chrome://extensions` -> **Developer mode** -> **Load unpacked**.
 
-### Why not the Chrome Web Store?
+### About the Chrome Web Store and Local Companion
 
-The Chrome Web Store installs only the extension package. Chrome does not allow an extension to install, register, or execute a local binary on its own.
+The Chrome Web Store installs the standalone extension package, keeps it updated automatically, and gives TabCurb a fixed Extension ID (compatible with corporate Chrome extension allowlists and requiring no Developer mode). Chrome does not allow an extension to install, register, or execute a local binary on its own.
 
-Two core parts of TabCurb require the Local Companion (`tabcurb-host`):
+Without the Local Companion, TabCurb still handles startup tab discarding, system-memory-pressure eviction, fallback Weighted Eviction, the open-tabs palette, and all tab protections.
+
+Two optional capabilities require the Local Companion (`tabcurb-host`):
 
 - **Exact Chrome & Per-Tab RAM:** Chrome extensions have no API to read Chrome's or individual tabs' real memory usage. They can only see system-wide free RAM and main-thread JS heap. The Local Companion reads Chrome's actual OS process memory (`phys_footprint` on macOS, PSS/RSS on Linux, Working Set and per-renderer Private Bytes on Windows) and attributes each renderer process to its open tabs.
 - **Automatic Folder Sync:** Chrome revokes background write access for browser-picked folders after a restart. The Local Companion writes conflict-free session snapshots directly to your iCloud Drive, Google Drive, OneDrive, Dropbox, or Syncthing folder in the background without an external server or cloud account.
 
-Installing from the Chrome Web Store would still require running a separate terminal command afterwards to install and register the companion. Installing with the guided script keeps both pieces in a single step and pre-registers the Extension ID automatically. The trade-off is that Developer mode must stay enabled in Chrome and updates require re-running the installer and clicking Reload.
+If you install from the Chrome Web Store and want those two capabilities, copy the companion-only command shown in **Settings** -> **System** -> **Local Companion**. Once installed, `tabcurb-host` checks GitHub Releases in the background at most once every 5 minutes after normal calls, verifies SHA-256 checksums, and updates itself automatically (set `TABCURB_NO_AUTO_UPDATE=1` to disable). The companion protocol is strictly backward-compatible across versions. If you prefer a single-step unpacked install, use the guided script above. See [docs/chrome-web-store.md](docs/chrome-web-store.md) for store publishing and GitHub Actions automation details.
 
 ## How Memory-Banded Eviction Works
 

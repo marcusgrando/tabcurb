@@ -25,6 +25,7 @@ import {
   dismissUpdateVersion,
   getUpdateAvailable,
   getUpdateStatus,
+  isExternallyManagedInstall,
 } from "./update.ts";
 import {
   computeOpenTabActions,
@@ -462,14 +463,19 @@ async function discardTabSafely(
 }
 
 async function ensureAlarm(): Promise<void> {
-  const [existingSweep, existingUpdate] = await Promise.all([
+  const [existingSweep, existingUpdate, externallyManaged] = await Promise.all([
     chrome.alarms.get(SWEEP_ALARM),
     chrome.alarms.get(UPDATE_ALARM),
+    isExternallyManagedInstall(),
   ]);
   if (!existingSweep || existingSweep.periodInMinutes !== SWEEP_PERIOD_MINUTES) {
     await chrome.alarms.create(SWEEP_ALARM, { periodInMinutes: SWEEP_PERIOD_MINUTES });
   }
-  if (!existingUpdate || existingUpdate.periodInMinutes !== UPDATE_CHECK_PERIOD_MINUTES) {
+  if (externallyManaged) {
+    if (existingUpdate) {
+      await chrome.alarms.clear(UPDATE_ALARM);
+    }
+  } else if (!existingUpdate || existingUpdate.periodInMinutes !== UPDATE_CHECK_PERIOD_MINUTES) {
     await chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: UPDATE_CHECK_PERIOD_MINUTES });
   }
 }
@@ -478,6 +484,7 @@ const EVENT_SWEEP_COOLDOWN_MS = 5_000;
 let lastEventSweepAt = 0;
 
 async function maybeCheckForUpdate(force = false): Promise<void> {
+  if (await isExternallyManagedInstall()) return;
   if (!isBrowserOnline()) return;
   const config = await loadConfig();
   if (!config.checkForUpdates) return;

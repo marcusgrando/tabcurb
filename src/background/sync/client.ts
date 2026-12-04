@@ -1,5 +1,6 @@
 import { createAsyncQueue } from "../../shared/config.ts";
 import type { DeviceIdentity, SyncFolderCandidate, SyncStatus } from "../../shared/types.ts";
+import { RECOMMENDED_HOST_VERSION, isHostUpdateRecommended } from "../update.ts";
 import { hasNativeMessagingPermission, NATIVE_HOST_NAME } from "../memory.ts";
 
 const DEVICE_IDENTITY_KEY = "tabCurb.deviceIdentity";
@@ -300,6 +301,8 @@ export async function getSyncStatus(): Promise<SyncStatus> {
   return buildDisabledSyncStatus(refreshedIdentity, lastSyncAt, {
     hostConnected: true,
     hostOutdated: !supportsDestination,
+    hostUpdateAvailable: isHostUpdateRecommended(resp.version),
+    recommendedHostVersion: RECOMMENDED_HOST_VERSION,
     hostVersion: resp.version ?? null,
     supportsDeviceManagement,
     enabled: Boolean(resp.enabled),
@@ -356,6 +359,8 @@ export async function configureSyncFolder(path: string | null): Promise<SyncStat
     ok: true,
     ...buildDisabledSyncStatus(refreshed, lastSyncAt, {
       hostConnected: true,
+      hostUpdateAvailable: isHostUpdateRecommended(resp.version),
+      recommendedHostVersion: RECOMMENDED_HOST_VERSION,
       hostVersion: resp.version ?? null,
       supportsDeviceManagement: resp.capabilities?.includes("manage_devices") === true,
       enabled: Boolean(resp.enabled),

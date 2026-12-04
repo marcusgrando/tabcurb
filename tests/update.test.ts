@@ -1,14 +1,20 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { computeBadge } from "../src/background/badge.ts";
-import { buildQuickUpdateCommand } from "../src/shared/config.ts";
+import { buildCompanionInstallCommand, buildQuickUpdateCommand } from "../src/shared/config.ts";
 import {
+  RECOMMENDED_HOST_VERSION,
   UPDATE_CHECK_INTERVAL_MS,
   UPDATE_STATE_KEY,
   checkForUpdate,
   dismissUpdateVersion,
+  getInstallManagement,
+  getUpdateAvailable,
   getUpdateStatus,
+  isExternallyManagedInstall,
+  isHostUpdateRecommended,
   isNewerVersion,
   isSafeReleaseUrl,
+  isStoreManagedInstall,
   parseSemver,
   resolveUpdateAvailable,
 } from "../src/background/update.ts";
@@ -78,6 +84,87 @@ describe("update semver and resolution", () => {
       "curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/install.sh | bash",
     );
   });
+
+  test("builds companion-only install command pinned to version and extension id", () => {
+    const extId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    expect(buildCompanionInstallCommand(extId, "0.11.1", "Mozilla/5.0 (Macintosh)")).toBe(
+      `curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/v0.11.1/native-host/install.sh | TABCURB_VERSION=v0.11.1 bash -s -- ${extId}`,
+    );
+    expect(buildCompanionInstallCommand(extId, "0.11.1", "Mozilla/5.0 (Windows NT 10.0)")).toBe(
+      `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/marcusgrando/tabcurb/v0.11.1/native-host/install.ps1))) -Version v0.11.1 ${extId}`,
+    );
+    expect(buildCompanionInstallCommand(extId, "bad;cmd", "Mozilla/5.0 (Linux)")).toBe(
+      `curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/native-host/install.sh | bash -s -- ${extId}`,
+    );
+  });
+
+  test("detects store-managed installs from manifest update_url and suppresses GitHub extension update nags", async () => {
+    expect(isStoreManagedInstall({ update_url: "https://clients2.google.com/service/update2/crx" })).toBe(true);
+    expect(isStoreManagedInstall({})).toBe(false);
+    expect(isStoreManagedInstall({ update_url: "" })).toBe(false);
+
+    storage.set(UPDATE_STATE_KEY, {
+      checkedAt: 1_000,
+      latestVersion: "0.12.0",
+      releaseUrl: "https://github.com/marcusgrando/tabcurb/releases/tag/v0.12.0",
+    });
+
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      ...(globalThis as unknown as { chrome: Record<string, unknown> }).chrome,
+      runtime: {
+        getManifest: () => ({
+          version: "0.11.1",
+          update_url: "https://clients2.google.com/service/update2/crx",
+        }),
+      },
+    };
+
+    expect(await getUpdateAvailable(true)).toBeNull();
+    const status = await getUpdateStatus(true);
+    expect(status.updateAvailable).toBeNull();
+    expect(status.updateStatus.storeManaged).toBe(true);
+    expect(status.updateStatus.installManagement).toBe("store");
+    expect(status.updateStatus.latestVersion).toBeNull();
+
+    // Enterprise-managed installs (installType === "admin") omit update_url when self-hosted
+    // via policy and must still suppress unpacked GitHub update prompts.
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      ...(globalThis as unknown as { chrome: Record<string, unknown> }).chrome,
+      runtime: {
+        getManifest: () => ({ version: "0.12.0" }),
+      },
+      management: {
+        getSelf: async () => ({ installType: "admin" }),
+      },
+    };
+    expect(await getInstallManagement()).toBe("admin");
+    expect(await isExternallyManagedInstall()).toBe(true);
+    expect(await getUpdateAvailable(true)).toBeNull();
+    const adminStatus = await getUpdateStatus(true);
+    expect(adminStatus.updateAvailable).toBeNull();
+    expect(adminStatus.updateStatus.storeManaged).toBe(true);
+    expect(adminStatus.updateStatus.installManagement).toBe("admin");
+
+    // Unpacked developer installs keep GitHub update checks active.
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      ...(globalThis as unknown as { chrome: Record<string, unknown> }).chrome,
+      management: {
+        getSelf: async () => ({ installType: "development" }),
+      },
+    };
+    expect(await getInstallManagement()).toBe("development");
+    expect(await isExternallyManagedInstall()).toBe(false);
+  });
+
+  test("recommends companion update only when host version is below RECOMMENDED_HOST_VERSION", () => {
+    expect(parseSemver(RECOMMENDED_HOST_VERSION)).not.toBeNull();
+    expect(isHostUpdateRecommended("0.11.1")).toBe(true);
+    expect(isHostUpdateRecommended("0.10.2", "0.12.0")).toBe(true);
+    expect(isHostUpdateRecommended("0.12.0", "0.12.0")).toBe(false);
+    expect(isHostUpdateRecommended("0.12.1", "0.12.0")).toBe(false);
+    expect(isHostUpdateRecommended(null, "0.12.0")).toBe(false);
+    expect(isHostUpdateRecommended("invalid", "0.12.0")).toBe(false);
+  });
 });
 
 describe("checkForUpdate caching and network handling", () => {
@@ -144,6 +231,8 @@ describe("checkForUpdate caching and network handling", () => {
       latestVersion: null,
       releaseUrl: null,
       dismissed: false,
+      storeManaged: false,
+      installManagement: "development",
     });
   });
 });

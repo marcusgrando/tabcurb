@@ -37,7 +37,7 @@
             <div class="setup-step-body">
               <strong>Connect Local Companion</strong>
               <p class="hint">
-                Measures exact Chrome and per-tab RAM for heaviest-first sleep and enables Folder Sync. Already pre-registered if you used the Quick Install command.
+                Optional. Measures exact Chrome and per-tab RAM for heaviest-first sleep and enables Folder Sync. Install it with the command under System (already pre-registered if you used the Quick Install script).
               </p>
               <div id="setup-native-status" class="status-text" role="status"></div>
             </div>
@@ -319,11 +319,11 @@
 
         <div class="cap-row">
           <div>
-            <strong>Automatic update checks</strong>
-            <p class="hint">
-              Checks GitHub Releases once a day for a newer version and shows an update banner with the install command. No personal data is sent.
+            <strong>Updates</strong>
+            <p class="hint" id="update-check-hint">
+              For unpacked installs, checks GitHub Releases once a day for a newer version and shows an update banner with the install command. No personal data is sent.
             </p>
-            <div class="checkbox-row compact">
+            <div id="check-updates-row" class="checkbox-row compact">
               <label class="checkbox">
                 <input id="check-updates" type="checkbox" />
                 <span>Notify when a new version is available</span>

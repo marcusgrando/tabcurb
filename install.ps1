@@ -193,15 +193,21 @@ try {
     Write-Ok "Local Companion installed to $BinPath"
 
     Write-Step "3/4" "Registering Local Companion with browsers..."
-    $Manifest = @{
-        name            = "com.tabcurb.host"
-        description     = "TabCurb exact Chrome memory reporter"
-        path            = $BinPath
-        type            = "stdio"
-        allowed_origins = @("chrome-extension://$ExtId/")
-    } | ConvertTo-Json -Depth 3
-
-    Set-Content -Path $ManifestPath -Value $Manifest -Encoding UTF8
+    $VersionOut = ""
+    try { $VersionOut = (& $BinPath --version 2>$null | Out-String).Trim() } catch {}
+    if ($VersionOut -match '^tabcurb-host \d+\.\d+\.\d+$') {
+        & $BinPath --write-manifest $ManifestPath $BinPath $ExtId
+        if ($LASTEXITCODE -ne 0) { throw "Failed to write native host manifest." }
+    } else {
+        $Manifest = @{
+            name            = "com.tabcurb.host"
+            description     = "TabCurb exact Chrome memory reporter"
+            path            = $BinPath
+            type            = "stdio"
+            allowed_origins = @("chrome-extension://$ExtId/")
+        } | ConvertTo-Json -Depth 3
+        Set-Content -Path $ManifestPath -Value $Manifest -Encoding UTF8
+    }
 
     foreach ($Key in $RegistryKeys) {
         New-Item -Path $Key -Force | Out-Null

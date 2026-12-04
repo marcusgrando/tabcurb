@@ -23,6 +23,26 @@ export function buildQuickUpdateCommand(
   return "curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/install.sh | bash";
 }
 
+export function buildCompanionInstallCommand(
+  extensionId: string,
+  version?: string,
+  userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "",
+): string {
+  const cleanId = /^[a-p]{32}$/.test(extensionId.trim()) ? extensionId.trim() : "<extension-id>";
+  const cleanVersion = typeof version === "string" ? version.trim().replace(/^v/, "") : "";
+  const pinnedTag = /^\d+\.\d+\.\d+$/.test(cleanVersion) ? `v${cleanVersion}` : null;
+  if (/Windows/i.test(userAgent)) {
+    if (pinnedTag) {
+      return `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/marcusgrando/tabcurb/${pinnedTag}/native-host/install.ps1))) -Version ${pinnedTag} ${cleanId}`;
+    }
+    return `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/marcusgrando/tabcurb/main/native-host/install.ps1))) ${cleanId}`;
+  }
+  if (pinnedTag) {
+    return `curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/${pinnedTag}/native-host/install.sh | TABCURB_VERSION=${pinnedTag} bash -s -- ${cleanId}`;
+  }
+  return `curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/main/native-host/install.sh | bash -s -- ${cleanId}`;
+}
+
 export class TimeoutError extends Error {
   constructor(message = "Operation timed out") {
     super(message);

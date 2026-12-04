@@ -292,6 +292,33 @@ json_escape() {
   printf '%s' "$s"
 }
 
+write_native_manifest() {
+  local manifest_file="$1"
+  local raw_bin="$2"
+  local escaped_bin="$3"
+  local new_id="$4"
+
+  # v0.12.0+ prints "tabcurb-host X.Y.Z" and merges allowed_origins natively via --write-manifest.
+  local version_out=""
+  version_out="$("$raw_bin" --version < /dev/null 2>/dev/null || true)"
+  if [[ "$version_out" =~ ^tabcurb-host[[:space:]][0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    "$raw_bin" --write-manifest "$manifest_file" "$raw_bin" "$new_id" < /dev/null
+    return $?
+  fi
+
+  cat > "$manifest_file" <<EOF
+{
+  "name": "com.tabcurb.host",
+  "description": "TabCurb exact Chrome memory reporter",
+  "path": "$escaped_bin",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://$new_id/"
+  ]
+}
+EOF
+}
+
 step "3/4" "Registering Local Companion with browsers..."
 ESCAPED_BIN_PATH="$(json_escape "$BIN_PATH")"
 REGISTERED_LIST=""
@@ -301,17 +328,7 @@ for i in "${!HOST_DIRS[@]}"; do
   PARENT_DIR="$(dirname "$DIR")"
   if [ -d "$PARENT_DIR" ]; then
     mkdir -p "$DIR"
-    cat > "$DIR/com.tabcurb.host.json" <<EOF
-{
-  "name": "com.tabcurb.host",
-  "description": "TabCurb exact Chrome memory reporter",
-  "path": "$ESCAPED_BIN_PATH",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://$EXT_ID/"
-  ]
-}
-EOF
+    write_native_manifest "$DIR/com.tabcurb.host.json" "$BIN_PATH" "$ESCAPED_BIN_PATH" "$EXT_ID"
     if [ -z "$REGISTERED_LIST" ]; then
       REGISTERED_LIST="$LABEL"
     else
@@ -323,17 +340,7 @@ done
 if [ -z "$REGISTERED_LIST" ]; then
   DIR="${HOST_DIRS[0]}"
   mkdir -p "$DIR"
-  cat > "$DIR/com.tabcurb.host.json" <<EOF
-{
-  "name": "com.tabcurb.host",
-  "description": "TabCurb exact Chrome memory reporter",
-  "path": "$ESCAPED_BIN_PATH",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://$EXT_ID/"
-  ]
-}
-EOF
+  write_native_manifest "$DIR/com.tabcurb.host.json" "$BIN_PATH" "$ESCAPED_BIN_PATH" "$EXT_ID"
   REGISTERED_LIST="${HOST_LABELS[0]} (default)"
 fi
 ok "Registered for $REGISTERED_LIST (Extension ID: $EXT_ID)"

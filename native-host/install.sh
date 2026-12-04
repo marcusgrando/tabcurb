@@ -122,7 +122,7 @@ build_from_source() {
   local target_dir="${CARGO_TARGET_DIR:-$HOME/.cache/tabcurb/target}"
   mkdir -p "$target_dir"
   echo "Building tabcurb-host (release)..."
-  CARGO_TARGET_DIR="$target_dir" cargo build --release --manifest-path "$SCRIPT_DIR/Cargo.toml"
+  env -u TABCURB_UPDATE_REPO CARGO_TARGET_DIR="$target_dir" cargo build --release --manifest-path "$SCRIPT_DIR/Cargo.toml"
   install -m 755 "$target_dir/release/tabcurb-host" "$BIN_PATH"
 }
 
@@ -175,23 +175,40 @@ else
   )
 fi
 
+write_native_manifest() {
+  local manifest_file="$1"
+  local raw_bin="$2"
+  local escaped_bin="$3"
+  local new_id="$4"
+
+  # v0.12.0+ prints "tabcurb-host X.Y.Z" and merges allowed_origins natively via --write-manifest.
+  local version_out=""
+  version_out="$("$raw_bin" --version < /dev/null 2>/dev/null || true)"
+  if [[ "$version_out" =~ ^tabcurb-host[[:space:]][0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    "$raw_bin" --write-manifest "$manifest_file" "$raw_bin" "$new_id" < /dev/null
+    return $?
+  fi
+
+  cat > "$manifest_file" <<EOF
+{
+  "name": "com.tabcurb.host",
+  "description": "TabCurb exact Chrome memory reporter",
+  "path": "$escaped_bin",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://$new_id/"
+  ]
+}
+EOF
+}
+
 ESCAPED_BIN_PATH="$(json_escape "$BIN_PATH")"
 REGISTERED=0
 for DIR in "${HOST_DIRS[@]}"; do
   PARENT_DIR="$(dirname "$DIR")"
   if [ -d "$PARENT_DIR" ]; then
     mkdir -p "$DIR"
-    cat > "$DIR/com.tabcurb.host.json" <<EOF
-{
-  "name": "com.tabcurb.host",
-  "description": "TabCurb exact Chrome memory reporter",
-  "path": "$ESCAPED_BIN_PATH",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://$EXT_ID/"
-  ]
-}
-EOF
+    write_native_manifest "$DIR/com.tabcurb.host.json" "$BIN_PATH" "$ESCAPED_BIN_PATH" "$EXT_ID"
     echo "Registered native host manifest at $DIR/com.tabcurb.host.json"
     REGISTERED=1
   fi
@@ -200,17 +217,7 @@ done
 if [ "$REGISTERED" -eq 0 ]; then
   DIR="${HOST_DIRS[0]}"
   mkdir -p "$DIR"
-  cat > "$DIR/com.tabcurb.host.json" <<EOF
-{
-  "name": "com.tabcurb.host",
-  "description": "TabCurb exact Chrome memory reporter",
-  "path": "$ESCAPED_BIN_PATH",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://$EXT_ID/"
-  ]
-}
-EOF
+  write_native_manifest "$DIR/com.tabcurb.host.json" "$BIN_PATH" "$ESCAPED_BIN_PATH" "$EXT_ID"
   echo "Registered native host manifest at $DIR/com.tabcurb.host.json"
 fi
 

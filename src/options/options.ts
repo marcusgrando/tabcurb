@@ -4,6 +4,7 @@ import {
   MAX_DISCARDS_WITHOUT_RELIEF,
   REOPEN_OPTIONS_KEY,
   SETUP_PENDING_KEY,
+  buildCompanionInstallCommand,
   buildQuickUpdateCommand,
   computeMemoryBudgetBytes,
   createAsyncQueue,
@@ -47,6 +48,8 @@ const skipOffline = document.getElementById("skip-offline") as HTMLInputElement;
 const enableSnapshots = document.getElementById("enable-snapshots") as HTMLInputElement;
 const snapshotIntervalMinutes = document.getElementById("snapshot-interval-minutes") as HTMLInputElement;
 const checkUpdates = document.getElementById("check-updates") as HTMLInputElement;
+const checkUpdatesRow = document.getElementById("check-updates-row") as HTMLElement;
+const updateCheckHint = document.getElementById("update-check-hint") as HTMLElement;
 const updateCheckStatus = document.getElementById("update-check-status") as HTMLElement;
 const btnCopyUpdateOpt = document.getElementById("btn-copy-update-opt") as HTMLButtonElement;
 const allowlist = document.getElementById("allowlist") as HTMLTextAreaElement;
@@ -450,12 +453,7 @@ const UPLOAD_PROTECTION_PERMS: chrome.permissions.Permissions = {
 };
 
 function buildInstallCommand(extensionId: string): string {
-  const versionTag = `v${chrome.runtime.getManifest().version}`;
-  const isWindows = /Windows/i.test(navigator.userAgent);
-  if (isWindows) {
-    return `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/marcusgrando/tabcurb/${versionTag}/native-host/install.ps1))) -Version ${versionTag} ${extensionId}`;
-  }
-  return `curl -fsSL https://raw.githubusercontent.com/marcusgrando/tabcurb/${versionTag}/native-host/install.sh | TABCURB_VERSION=${versionTag} bash -s -- ${extensionId}`;
+  return buildCompanionInstallCommand(extensionId, chrome.runtime.getManifest().version, navigator.userAgent);
 }
 
 let setupVisible = false;
@@ -571,11 +569,39 @@ async function refreshPermissionsUI(): Promise<void> {
   hasUploadPerm = hasUpload;
 
   btnNativePerm.textContent = hasNative ? "Revoke" : "Enable";
-  nativeStatus.textContent = hasNative ? "Permission granted." : "Permission is off. TabCurb uses system RAM.";
-  nativeStatus.className = `status-text ${hasNative ? "ok" : ""}`;
+  renderNativeStatus();
 
   syncPermissionCheckboxes();
   renderSetupCard();
+}
+
+function renderNativeStatus(): void {
+  if (!hasNativePerm) {
+    nativeStatus.textContent = "Permission is off. TabCurb uses system RAM.";
+    nativeStatus.className = "status-text";
+    return;
+  }
+  if (lastSyncStatus?.hostConnected) {
+    const versionPart = lastSyncStatus.hostVersion ? `v${lastSyncStatus.hostVersion}` : "connected";
+    if (lastSyncStatus.hostOutdated) {
+      nativeStatus.textContent =
+        lastSyncStatus.lastError ??
+        `Connected (${versionPart}), but this companion is outdated. Run the command above to upgrade.`;
+      nativeStatus.className = "status-text err";
+      return;
+    }
+    if (lastSyncStatus.hostUpdateAvailable && lastSyncStatus.recommendedHostVersion) {
+      nativeStatus.textContent =
+        `Connected: tabcurb-host ${versionPart}. Companion v${lastSyncStatus.recommendedHostVersion}+ is available. Run the command above to update.`;
+      nativeStatus.className = "status-text";
+      return;
+    }
+    nativeStatus.textContent = `Connected: tabcurb-host ${versionPart}.`;
+    nativeStatus.className = "status-text ok";
+    return;
+  }
+  nativeStatus.textContent = "Permission granted.";
+  nativeStatus.className = "status-text ok";
 }
 
 function formatSnapshotTime(ts: number): string {
@@ -820,6 +846,7 @@ async function refreshSyncUI(): Promise<void> {
   lastSyncStatus = status ?? null;
   currentDeviceId = status?.deviceId ?? null;
   supportsDeviceManagement = Boolean(status?.supportsDeviceManagement);
+  renderNativeStatus();
   if (!status?.hostConnected) {
     lastSyncCandidates = [];
     syncedDevices = [];
@@ -1350,6 +1377,28 @@ let latestAvailableVersion: string | null = null;
 
 function renderUpdateCheckStatus(status: StatusPayload): void {
   const version = chrome.runtime.getManifest().version;
+  const management = status.updateStatus?.installManagement ?? (status.updateStatus?.storeManaged ? "store" : "development");
+  if (management !== "development") {
+    latestAvailableVersion = null;
+    checkUpdatesRow.classList.add("hidden");
+    btnCopyUpdateOpt.classList.add("hidden");
+    if (management === "admin") {
+      updateCheckHint.textContent =
+        "Extension updates are managed by your administrator. When installed, prebuilt Local Companion releases update automatically in the background.";
+      updateCheckStatus.textContent = `Managed by your administrator (installed v${version}).`;
+    } else if (management === "store") {
+      updateCheckHint.textContent =
+        "Extension updates are delivered automatically by the Chrome Web Store. When installed, prebuilt Local Companion releases update automatically in the background.";
+      updateCheckStatus.textContent = `Managed by Chrome Web Store (installed v${version}).`;
+    } else {
+      updateCheckHint.textContent =
+        "Extension updates are managed externally. When installed, prebuilt Local Companion releases update automatically in the background.";
+      updateCheckStatus.textContent = `Managed externally (installed v${version}).`;
+    }
+    updateCheckStatus.className = "status-text";
+    return;
+  }
+  checkUpdatesRow.classList.remove("hidden");
   if (!status.config.checkForUpdates) {
     latestAvailableVersion = null;
     updateCheckStatus.textContent = `Automatic checks are off (installed v${version}).`;

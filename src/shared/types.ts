@@ -37,11 +37,15 @@ export interface UpdateAvailableInfo {
   releaseUrl: string;
 }
 
+export type InstallManagement = "development" | "store" | "admin" | "managed";
+
 export interface UpdateCheckStatus {
   checkedAt: number | null;
   latestVersion: string | null;
   releaseUrl: string | null;
   dismissed: boolean;
+  storeManaged?: boolean;
+  installManagement?: InstallManagement;
 }
 
 export interface TabActivityRecord {
@@ -254,6 +258,8 @@ export interface SyncFolderCandidate {
 export interface SyncStatus {
   hostConnected: boolean;
   hostOutdated?: boolean;
+  hostUpdateAvailable?: boolean;
+  recommendedHostVersion?: string;
   hostVersion?: string | null;
   supportsDeviceManagement?: boolean;
   enabled: boolean;

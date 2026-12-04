@@ -81,6 +81,7 @@ function Build-FromSource {
     New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
     Write-Host "Building tabcurb-host (release)..."
     $env:CARGO_TARGET_DIR = $TargetDir
+    Remove-Item Env:TABCURB_UPDATE_REPO -ErrorAction SilentlyContinue
     cargo build --release --manifest-path $CargoToml
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed." }
     Copy-Item -Force (Join-Path $TargetDir "release\tabcurb-host.exe") $BinPath
@@ -113,15 +114,21 @@ if ($FromSource) {
     Download-Prebuilt
 }
 
-$Manifest = @{
-    name            = "com.tabcurb.host"
-    description     = "TabCurb exact Chrome memory reporter"
-    path            = $BinPath
-    type            = "stdio"
-    allowed_origins = @("chrome-extension://$ExtensionId/")
-} | ConvertTo-Json -Depth 3
-
-Set-Content -Path $ManifestPath -Value $Manifest -Encoding UTF8
+$VersionOut = ""
+try { $VersionOut = (& $BinPath --version 2>$null | Out-String).Trim() } catch {}
+if ($VersionOut -match '^tabcurb-host \d+\.\d+\.\d+$') {
+    & $BinPath --write-manifest $ManifestPath $BinPath $ExtensionId
+    if ($LASTEXITCODE -ne 0) { throw "Failed to write native host manifest." }
+} else {
+    $Manifest = @{
+        name            = "com.tabcurb.host"
+        description     = "TabCurb exact Chrome memory reporter"
+        path            = $BinPath
+        type            = "stdio"
+        allowed_origins = @("chrome-extension://$ExtensionId/")
+    } | ConvertTo-Json -Depth 3
+    Set-Content -Path $ManifestPath -Value $Manifest -Encoding UTF8
+}
 
 $RegistryKeys = @(
     "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.tabcurb.host",

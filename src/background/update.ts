@@ -1,4 +1,4 @@
-import type { UpdateAvailableInfo, UpdateCheckStatus } from "../shared/types.ts";
+import type { InstallManagement, UpdateAvailableInfo, UpdateCheckStatus } from "../shared/types.ts";
 
 export const UPDATE_STATE_KEY = "tabCurb.updateState";
 export const UPDATE_ALARM = "tabcurb-update-check";
@@ -6,6 +6,62 @@ export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const UPDATE_CHECK_PERIOD_MINUTES = 24 * 60;
 export const LATEST_RELEASE_API_URL = "https://api.github.com/repos/marcusgrando/tabcurb/releases/latest";
 const ALLOWED_RELEASE_URL_PREFIX = "https://github.com/marcusgrando/tabcurb/releases/";
+
+/**
+ * Minimum Local Companion version that provides all current host features (automatic background
+ * self-updates, process memory breakdown, destination checks, device management). Bump only when
+ * native-host/ ships a user-visible fix or capability so extension-only Chrome Web Store updates
+ * never nag users to reinstall the companion binary.
+ */
+export const RECOMMENDED_HOST_VERSION = "0.12.0";
+
+/**
+ * Chrome injects `update_url` into manifests installed from the Chrome Web Store or
+ * enterprise update feeds, and omits it for unpacked developer installs.
+ */
+export function isStoreManagedInstall(
+  manifest: { update_url?: string } | undefined = chrome.runtime?.getManifest?.(),
+): boolean {
+  return typeof manifest?.update_url === "string" && manifest.update_url.trim().length > 0;
+}
+
+/**
+ * Distinguishes unpacked developer installs (`installType === "development"`) from Chrome Web
+ * Store, enterprise policy (`"admin"`, even without `update_url`), and sideloaded installs.
+ * `chrome.management.getSelf()` requires no additional manifest permission.
+ */
+export async function getInstallManagement(
+  manifest: { update_url?: string } | undefined = chrome.runtime?.getManifest?.(),
+): Promise<InstallManagement> {
+  try {
+    if (typeof chrome.management?.getSelf === "function") {
+      const info = await chrome.management.getSelf();
+      if (info?.installType === "development") {
+        return isStoreManagedInstall(manifest) ? "store" : "development";
+      }
+      if (info?.installType === "admin") return "admin";
+      if (info?.installType === "normal") return "store";
+      if (typeof info?.installType === "string") return "managed";
+    }
+  } catch {
+    // Fall back to manifest update_url when chrome.management.getSelf is unavailable.
+  }
+  return isStoreManagedInstall(manifest) ? "store" : "development";
+}
+
+export async function isExternallyManagedInstall(
+  manifest: { update_url?: string } | undefined = chrome.runtime?.getManifest?.(),
+): Promise<boolean> {
+  return (await getInstallManagement(manifest)) !== "development";
+}
+
+export function isHostUpdateRecommended(
+  hostVersion: string | null | undefined,
+  recommendedVersion = RECOMMENDED_HOST_VERSION,
+): boolean {
+  if (!hostVersion) return false;
+  return isNewerVersion(recommendedVersion, hostVersion);
+}
 
 export interface UpdateCheckState {
   checkedAt: number;
@@ -85,8 +141,14 @@ export function getInstalledVersion(): string {
   return chrome.runtime?.getManifest?.()?.version ?? "0.0.0";
 }
 
-export async function getUpdateAvailable(enabled: boolean, currentVersion = getInstalledVersion()): Promise<UpdateAvailableInfo | null> {
+export async function getUpdateAvailable(
+  enabled: boolean,
+  currentVersion = getInstalledVersion(),
+  externallyManaged?: boolean,
+): Promise<UpdateAvailableInfo | null> {
   if (!enabled) return null;
+  const managed = externallyManaged ?? (await isExternallyManagedInstall());
+  if (managed) return null;
   const state = await loadUpdateState();
   return resolveUpdateAvailable(state, currentVersion, enabled);
 }
@@ -94,7 +156,27 @@ export async function getUpdateAvailable(enabled: boolean, currentVersion = getI
 export async function getUpdateStatus(
   enabled: boolean,
   currentVersion = getInstalledVersion(),
+  externallyManaged?: boolean,
 ): Promise<{ updateAvailable: UpdateAvailableInfo | null; updateStatus: UpdateCheckStatus }> {
+  const installManagement: InstallManagement =
+    externallyManaged === true
+      ? "store"
+      : externallyManaged === false
+        ? "development"
+        : await getInstallManagement();
+  if (installManagement !== "development") {
+    return {
+      updateAvailable: null,
+      updateStatus: {
+        checkedAt: null,
+        latestVersion: null,
+        releaseUrl: null,
+        dismissed: false,
+        storeManaged: true,
+        installManagement,
+      },
+    };
+  }
   const state = await loadUpdateState();
   const updateAvailable = resolveUpdateAvailable(state, currentVersion, enabled);
   const latest = state?.latestVersion ? normalizeVersion(state.latestVersion) : null;
@@ -110,6 +192,8 @@ export async function getUpdateStatus(
       latestVersion: hasNewer ? latest : null,
       releaseUrl: hasNewer ? (state?.releaseUrl ?? null) : null,
       dismissed,
+      storeManaged: false,
+      installManagement: "development",
     },
   };
 }

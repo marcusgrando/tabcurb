@@ -1,12 +1,13 @@
 {
   "name": "tabcurb",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "bun run scripts/build.ts",
     "icons": "bun run scripts/generate-icons.ts",
     "package": "bun run build && rm -f dist/tabcurb-extension.zip && (cd dist && zip -qr tabcurb-extension.zip .)",
+    "publish:cws": "bun run scripts/publish-cws.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:ui": "bun run build && bun tests/extension-ui.ts && bun tests/form-observer.ts && bun tests/upload-observer.ts",

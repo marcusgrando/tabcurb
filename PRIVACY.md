@@ -1,6 +1,6 @@
 # Privacy Policy — TabCurb
 
-**Last updated:** 2026-12-03
+**Last updated:** 2026-12-10
 
 TabCurb runs entirely on your device. It does not collect, transmit, sell, or share any personal data, browsing history, or telemetry with any server.
 
@@ -45,7 +45,7 @@ TabCurb makes no telemetry, analytics, or user-data requests. Chrome Web Store a
 
 ## Incognito Mode
 
-TabCurb declares `"incognito": "not_allowed"` and does not run in or persist data from Incognito windows.
+TabCurb uses `"incognito": "spanning"`, which Chrome keeps disabled by default. If you explicitly turn on **Allow in Incognito** in `chrome://extensions` and have the Local Companion installed, TabCurb reads only numeric Incognito tab counts and renderer process IDs to show aggregate Incognito memory in the breakdown. Incognito URLs, titles, and tab entries are never listed in the palette, never auto-slept, never inspected by page scripts, and never written to browser storage or Folder Sync.
 
 ## Third Parties
 

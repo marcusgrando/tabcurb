@@ -43,6 +43,7 @@ function hasRuntime(): boolean {
 
 function installObserver() {
   if (getObserverHandle() || !hasRuntime() || !chrome.runtime.onMessage) return;
+  if (chrome.extension?.inIncognitoContext) return;
   const controller = new AbortController();
   // Signature of each field before its pending edit. undefined: no comparable signature.
   const originals = new WeakMap<HTMLElement, string | undefined>();

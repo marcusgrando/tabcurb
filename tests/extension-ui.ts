@@ -189,7 +189,13 @@ try {
   await popup.setViewportSize({ width: 360, height: 600 });
   assert.ok(await popup.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 
-  await search.press("Enter");
+  // Pressing Enter activates the selected tab and immediately closes the popup,
+  // which can close the target before Playwright finishes the keyup round-trip.
+  const popupClosed = popup.waitForEvent("close");
+  await search.press("Enter").catch((err) => {
+    if (!/Target page, context or browser has been closed/i.test(String(err))) throw err;
+  });
+  await popupClosed;
   await options.waitForFunction(async () => {
     const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
     return active?.url === "https://work.example.test/3" && !active.discarded;
@@ -234,6 +240,34 @@ try {
             metric: "pss",
             overBudget: false,
             checkedAt: Date.now(),
+          },
+          memoryBreakdown: {
+            tabsBytes: 1850 * MiB,
+            tabsCount: 4,
+            incognitoBytes: 520 * MiB,
+            incognitoLoadedCount: 2,
+            incognitoTotalCount: 3,
+            incognitoAccess: true,
+            extensionsBytes: 544 * MiB,
+            extensionsCount: 6,
+            extensionProcessBytes: [286 * MiB, 140 * MiB, 58 * MiB, 20 * MiB],
+            extensionHelpers: [
+              { name: "1Password-BrowserSupport", bytes: 58 * MiB },
+              { name: "chrome-native-host", bytes: 2 * MiB },
+            ],
+            browserBytes: 400 * MiB,
+            browserCount: 1,
+            gpuBytes: 300 * MiB,
+            gpuCount: 1,
+            servicesBytes: 192 * MiB,
+            servicesCount: 4,
+            networkServiceBytes: 65 * MiB,
+            storageServiceBytes: 18 * MiB,
+            audioServiceBytes: 36 * MiB,
+            videoCaptureServiceBytes: 72 * MiB,
+            otherBytes: 130 * MiB,
+            otherRenderersCount: 2,
+            otherRendererProcessBytes: [90 * MiB, 40 * MiB],
           },
           online: true,
           loadedCount: 4,
@@ -292,6 +326,18 @@ try {
   const formSleepBtn = formRow.getByRole("button", { name: "Sleep", exact: true });
   assert.ok(await formSleepBtn.isVisible(), "Form-protected tabs must still offer manual Sleep");
   assert.match((await formSleepBtn.getAttribute("title")) ?? "", /unsaved form edits will be lost/i);
+  assert.match(await memPopup.locator("#memory-legend").innerText(), /Incognito\s+520 MB/);
+  await memPopup.locator("#btn-breakdown").click();
+  await memPopup.locator("#memory-breakdown").waitFor({ state: "visible" });
+  const breakdownText = await memPopup.locator("#memory-breakdown").innerText();
+  assert.match(breakdownText, /Incognito.*2\/3 tabs.*520 MB/s);
+  assert.match(breakdownText, /Extensions:\s+286 MB, 140 MB, 58 MB, \+1/);
+  assert.match(breakdownText, /Ext\. helpers:\s+1Password-BrowserSupport 58 MB · chrome-native-host 2 MB/);
+  assert.match(breakdownText, /Services:\s+Video 72 MB · Network 65 MB · Audio 36 MB · Storage 18 MB/);
+  assert.match(breakdownText, /Other renderers:\s+90 MB, 40 MB/);
+  assert.doesNotMatch(breakdownText, /Allow in Incognito/);
+  await memPopup.setViewportSize({ width: 360, height: 600 });
+  assert.ok(await memPopup.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await memPopup.close();
 
   // Quick setup translates native host missing errors into layperson steps and hides the guide once connected.

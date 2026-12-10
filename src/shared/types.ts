@@ -88,6 +88,11 @@ export interface TabWeightSample {
 export type MemorySource = "native_host" | "system_memory";
 export type MemoryPressure = "normal" | "moderate" | "critical";
 
+export interface ExtensionHelperMemory {
+  name: string;
+  bytes: number;
+}
+
 export interface RawChromeMemoryBreakdown {
   browserBytes: number;
   browserCount: number;
@@ -95,11 +100,14 @@ export interface RawChromeMemoryBreakdown {
   gpuCount: number;
   extensionsBytes: number;
   extensionsCount: number;
+  extensionProcessBytes?: number[];
+  extensionHelpers?: ExtensionHelperMemory[];
   servicesBytes: number;
   servicesCount: number;
   networkServiceBytes: number;
   storageServiceBytes: number;
   audioServiceBytes: number;
+  videoCaptureServiceBytes: number;
   renderersBytes: number;
   renderersCount: number;
   otherBytes: number;
@@ -109,8 +117,14 @@ export interface RawChromeMemoryBreakdown {
 export interface ChromeMemoryBreakdown {
   tabsBytes: number;
   tabsCount: number;
+  incognitoBytes: number;
+  incognitoLoadedCount: number;
+  incognitoTotalCount: number;
+  incognitoAccess: boolean;
   extensionsBytes: number;
   extensionsCount: number;
+  extensionProcessBytes: number[];
+  extensionHelpers: ExtensionHelperMemory[];
   browserBytes: number;
   browserCount: number;
   gpuBytes: number;
@@ -120,7 +134,10 @@ export interface ChromeMemoryBreakdown {
   networkServiceBytes: number;
   storageServiceBytes: number;
   audioServiceBytes: number;
+  videoCaptureServiceBytes: number;
   otherBytes: number;
+  otherRenderersCount: number;
+  otherRendererProcessBytes: number[];
 }
 
 export interface MemorySnapshot {

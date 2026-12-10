@@ -60,15 +60,47 @@ function formatTabMemory(bytes: number): string {
   return formatMb(bytes);
 }
 
-function buildServicesTooltip(bd: ChromeMemoryBreakdown): string | null {
-  const parts: string[] = [];
-  if (bd.networkServiceBytes > 0) parts.push(`Network ${formatTabMemory(bd.networkServiceBytes)}`);
-  if (bd.storageServiceBytes > 0) parts.push(`Storage ${formatTabMemory(bd.storageServiceBytes)}`);
-  if (bd.audioServiceBytes > 0) parts.push(`Audio ${formatTabMemory(bd.audioServiceBytes)}`);
-  const known = bd.networkServiceBytes + bd.storageServiceBytes + bd.audioServiceBytes;
+function buildServicesSummary(bd: ChromeMemoryBreakdown): string | null {
+  const entries: Array<{ label: string; bytes: number }> = [
+    { label: "Video", bytes: bd.videoCaptureServiceBytes },
+    { label: "Network", bytes: bd.networkServiceBytes },
+    { label: "Storage", bytes: bd.storageServiceBytes },
+    { label: "Audio", bytes: bd.audioServiceBytes },
+  ]
+    .filter((entry) => entry.bytes > 0)
+    .sort((a, b) => b.bytes - a.bytes);
+  const parts = entries.map((entry) => `${entry.label} ${formatTabMemory(entry.bytes)}`);
+  const known =
+    bd.videoCaptureServiceBytes + bd.networkServiceBytes + bd.storageServiceBytes + bd.audioServiceBytes;
   const remaining = Math.max(0, bd.servicesBytes - known);
   if (remaining > 0 && parts.length > 0) parts.push(`Other ${formatTabMemory(remaining)}`);
   return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function formatTopSizes(sizes: number[], limit = 3): string | null {
+  const positive = sizes.filter((bytes) => Number.isFinite(bytes) && bytes > 0);
+  if (positive.length === 0) return null;
+  const shown = positive.slice(0, limit).map((bytes) => formatTabMemory(bytes));
+  const extra = positive.length - shown.length;
+  return extra > 0 ? `${shown.join(", ")}, +${extra}` : shown.join(", ");
+}
+
+function formatExtensionHelpers(
+  helpers: ChromeMemoryBreakdown["extensionHelpers"],
+  limit = 3,
+): string | null {
+  const positive = helpers.filter((h) => h.name && Number.isFinite(h.bytes) && h.bytes > 0);
+  if (positive.length === 0) return null;
+  const shown = positive.slice(0, limit).map((h) => `${h.name} ${formatTabMemory(h.bytes)}`);
+  const extra = positive.length - shown.length;
+  return extra > 0 ? `${shown.join(" · ")} · +${extra}` : shown.join(" · ");
+}
+
+function formatIncognitoSub(bd: ChromeMemoryBreakdown): string {
+  if (bd.incognitoTotalCount > bd.incognitoLoadedCount) {
+    return `${bd.incognitoLoadedCount}/${bd.incognitoTotalCount} tabs`;
+  }
+  return `${bd.incognitoLoadedCount} loaded`;
 }
 
 function makeDot(colorVar: string): HTMLSpanElement {
@@ -93,6 +125,7 @@ function clearMemoryBreakdown(): void {
 function renderMemoryBreakdown(memory: MemorySnapshot, bd: ChromeMemoryBreakdown): void {
   const combinedOtherBytes = bd.servicesBytes + bd.otherBytes;
   const denom = Math.max(1, memory.budgetBytes, memory.usedBytes);
+  const incognitoSub = formatIncognitoSub(bd);
   const segments: Array<{ label: string; bytes: number; colorVar: string; title: string }> = [
     {
       label: "Tabs",
@@ -100,6 +133,16 @@ function renderMemoryBreakdown(memory: MemorySnapshot, bd: ChromeMemoryBreakdown
       colorVar: "--seg-tabs",
       title: `Tabs (${bd.tabsCount} loaded): ${formatTabMemory(bd.tabsBytes)}`,
     },
+    ...(bd.incognitoBytes > 0
+      ? [
+          {
+            label: "Incognito",
+            bytes: bd.incognitoBytes,
+            colorVar: "--seg-incognito",
+            title: `Incognito (${incognitoSub}): ${formatTabMemory(bd.incognitoBytes)}`,
+          },
+        ]
+      : []),
     {
       label: "Extensions",
       bytes: bd.extensionsBytes,
@@ -157,6 +200,7 @@ function renderMemoryBreakdown(memory: MemorySnapshot, bd: ChromeMemoryBreakdown
   memoryBreakdownPanel.classList.toggle("hidden", !breakdownExpanded);
   memoryBreakdownPanel.replaceChildren();
 
+  const servicesSummary = buildServicesSummary(bd);
   const grid = document.createElement("div");
   grid.className = "breakdown-grid";
   const detailRows: Array<{
@@ -167,6 +211,17 @@ function renderMemoryBreakdown(memory: MemorySnapshot, bd: ChromeMemoryBreakdown
     tooltip?: string | null;
   }> = [
     { label: "Tabs", sub: `· ${bd.tabsCount}`, bytes: bd.tabsBytes, colorVar: "--seg-tabs" },
+    ...(bd.incognitoBytes > 0 || bd.incognitoTotalCount > 0
+      ? [
+          {
+            label: "Incognito",
+            sub: `· ${incognitoSub}`,
+            bytes: bd.incognitoBytes,
+            colorVar: "--seg-incognito",
+            tooltip: "Private tabs are measured in aggregate only and never saved or auto-slept",
+          },
+        ]
+      : []),
     {
       label: "Extensions",
       sub: bd.extensionsCount > 0 ? `· ${bd.extensionsCount} proc` : undefined,
@@ -180,13 +235,16 @@ function renderMemoryBreakdown(memory: MemorySnapshot, bd: ChromeMemoryBreakdown
       sub: bd.servicesCount > 0 ? `· ${bd.servicesCount} proc` : undefined,
       bytes: bd.servicesBytes,
       colorVar: "--seg-other",
-      tooltip: buildServicesTooltip(bd),
+      tooltip: servicesSummary,
     },
     {
       label: "Other renderers",
+      sub: bd.otherRenderersCount > 0 ? `· ${bd.otherRenderersCount} proc` : undefined,
       bytes: bd.otherBytes,
       colorVar: "--seg-other",
-      tooltip: "Other profiles, incognito, DevTools, or spare renderers",
+      tooltip: bd.incognitoAccess
+        ? "Other profiles, DevTools, WebUI, service workers, or spare renderers"
+        : "Other profiles, Incognito, DevTools, WebUI, service workers, or spare renderers",
     },
   ];
 
@@ -213,10 +271,22 @@ function renderMemoryBreakdown(memory: MemorySnapshot, bd: ChromeMemoryBreakdown
     grid.appendChild(row);
   }
 
+  const subDetails: Array<{ label: string; value: string }> = [];
+  const extProcsText = formatTopSizes(bd.extensionProcessBytes);
+  if (extProcsText) subDetails.push({ label: "Extensions:", value: extProcsText });
+  const extHelpersText = formatExtensionHelpers(bd.extensionHelpers);
+  if (extHelpersText) subDetails.push({ label: "Ext. helpers:", value: extHelpersText });
+  if (servicesSummary) subDetails.push({ label: "Services:", value: servicesSummary });
+  const otherProcsText = formatTopSizes(bd.otherRendererProcessBytes);
+  if (otherProcsText) subDetails.push({ label: "Other renderers:", value: otherProcsText });
+
+  const hintStack = document.createElement("div");
+  hintStack.className = "bd-hint-stack";
+
   const hint = document.createElement("div");
   hint.className = "bd-hint";
   const hintText = document.createElement("span");
-  hintText.textContent = "Per-extension details: Chrome Task Manager";
+  hintText.textContent = "Per-extension names: Chrome Task Manager";
   const shortcut = document.createElement("span");
   if (typeof navigator !== "undefined" && /\bMac\b/i.test(navigator.userAgent)) {
     shortcut.textContent = "Window → Task Manager";
@@ -228,8 +298,35 @@ function renderMemoryBreakdown(memory: MemorySnapshot, bd: ChromeMemoryBreakdown
     shortcut.append(k1, "+", k2);
   }
   hint.append(hintText, shortcut);
+  hintStack.appendChild(hint);
 
-  memoryBreakdownPanel.append(grid, hint);
+  if (!bd.incognitoAccess && bd.otherBytes > 0) {
+    const incogNote = document.createElement("div");
+    incogNote.className = "bd-hint-note";
+    incogNote.textContent =
+      "Incognito tabs are counted in Other until you turn on Allow in Incognito in chrome://extensions.";
+    hintStack.appendChild(incogNote);
+  }
+
+  if (subDetails.length > 0) {
+    const detailsList = document.createElement("div");
+    detailsList.className = "bd-details-list";
+    for (const item of subDetails) {
+      const line = document.createElement("div");
+      line.className = "bd-detail-line";
+      const lbl = document.createElement("span");
+      lbl.className = "bd-detail-label";
+      lbl.textContent = item.label;
+      const val = document.createElement("span");
+      val.className = "bd-detail-value";
+      val.textContent = item.value;
+      line.append(lbl, val);
+      detailsList.appendChild(line);
+    }
+    memoryBreakdownPanel.append(grid, detailsList, hintStack);
+  } else {
+    memoryBreakdownPanel.append(grid, hintStack);
+  }
 }
 
 function formatAge(timestamp: number): string {

@@ -101,6 +101,32 @@ function nonNegativeNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function parseByteList(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: number[] = [];
+  for (const item of raw) {
+    const val = nonNegativeNumber(item);
+    if (val !== null) out.push(val);
+    if (out.length >= 64) break;
+  }
+  return out;
+}
+
+function parseExtensionHelpers(raw: unknown): Array<{ name: string; bytes: number }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<{ name: string; bytes: number }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? rec.name.trim() : "";
+    const bytes = nonNegativeNumber(rec.bytes);
+    if (!name || bytes === null) continue;
+    out.push({ name: name.slice(0, 64), bytes });
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+
 function parseBreakdown(raw: unknown): RawChromeMemoryBreakdown | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
@@ -120,6 +146,8 @@ function parseBreakdown(raw: unknown): RawChromeMemoryBreakdown | undefined {
   ) {
     return undefined;
   }
+  const extensionProcessBytes = parseByteList(obj.extensionProcessBytes);
+  const extensionHelpers = parseExtensionHelpers(obj.extensionHelpers);
   return {
     browserBytes,
     browserCount: Math.round(nonNegativeNumber(obj.browserCount) ?? 0),
@@ -127,11 +155,14 @@ function parseBreakdown(raw: unknown): RawChromeMemoryBreakdown | undefined {
     gpuCount: Math.round(nonNegativeNumber(obj.gpuCount) ?? 0),
     extensionsBytes,
     extensionsCount: Math.round(nonNegativeNumber(obj.extensionsCount) ?? 0),
+    ...(extensionProcessBytes ? { extensionProcessBytes } : {}),
+    ...(extensionHelpers ? { extensionHelpers } : {}),
     servicesBytes,
     servicesCount: Math.round(nonNegativeNumber(obj.servicesCount) ?? 0),
     networkServiceBytes: nonNegativeNumber(obj.networkServiceBytes) ?? 0,
     storageServiceBytes: nonNegativeNumber(obj.storageServiceBytes) ?? 0,
     audioServiceBytes: nonNegativeNumber(obj.audioServiceBytes) ?? 0,
+    videoCaptureServiceBytes: nonNegativeNumber(obj.videoCaptureServiceBytes) ?? 0,
     renderersBytes,
     renderersCount: Math.round(nonNegativeNumber(obj.renderersCount) ?? 0),
     otherBytes,

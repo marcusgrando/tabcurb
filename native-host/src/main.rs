@@ -45,6 +45,12 @@ struct NativeRequest {
     content: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtensionHelperMemory {
+    name: String,
+    bytes: u64,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct MemoryBreakdown {
     browser_bytes: u64,
@@ -53,11 +59,14 @@ struct MemoryBreakdown {
     gpu_count: usize,
     extensions_bytes: u64,
     extensions_count: usize,
+    extension_process_bytes: Vec<u64>,
+    extension_helpers: Vec<ExtensionHelperMemory>,
     services_bytes: u64,
     services_count: usize,
     network_service_bytes: u64,
     storage_service_bytes: u64,
     audio_service_bytes: u64,
+    video_capture_service_bytes: u64,
     renderers_bytes: u64,
     renderers_count: usize,
     other_bytes: u64,
@@ -70,15 +79,17 @@ enum UtilityService {
     Network,
     Storage,
     Audio,
+    VideoCapture,
     Other,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ProcessCategory {
     Browser,
     Gpu,
     Extension,
+    ExtensionHelper { name: String },
     Renderer { client_id: Option<u32> },
     Utility { service: UtilityService },
     Other,
@@ -99,6 +110,12 @@ impl MemoryBreakdown {
             ProcessCategory::Extension => {
                 self.extensions_bytes = self.extensions_bytes.saturating_add(bytes);
                 self.extensions_count += 1;
+                self.extension_process_bytes.push(bytes);
+            }
+            ProcessCategory::ExtensionHelper { name } => {
+                self.extensions_bytes = self.extensions_bytes.saturating_add(bytes);
+                self.extensions_count += 1;
+                self.extension_helpers.push(ExtensionHelperMemory { name, bytes });
             }
             ProcessCategory::Renderer { .. } => {
                 self.renderers_bytes = self.renderers_bytes.saturating_add(bytes);
@@ -118,6 +135,10 @@ impl MemoryBreakdown {
                     }
                     UtilityService::Audio => {
                         self.audio_service_bytes = self.audio_service_bytes.saturating_add(bytes);
+                    }
+                    UtilityService::VideoCapture => {
+                        self.video_capture_service_bytes =
+                            self.video_capture_service_bytes.saturating_add(bytes);
                     }
                     UtilityService::Other => {}
                 }
@@ -496,6 +517,16 @@ fn memory_report_json(r: &MemoryReport) -> serde_json::Value {
         .map(|(id, &bytes)| (id.to_string(), json!(bytes)))
         .collect();
     let b = &r.breakdown;
+    let mut extension_process_bytes = b.extension_process_bytes.clone();
+    extension_process_bytes.sort_unstable_by(|a, b| b.cmp(a));
+    extension_process_bytes.truncate(64);
+    let mut extension_helpers = b.extension_helpers.clone();
+    extension_helpers.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    extension_helpers.truncate(32);
+    let helpers_json: Vec<serde_json::Value> = extension_helpers
+        .into_iter()
+        .map(|h| json!({ "name": h.name, "bytes": h.bytes }))
+        .collect();
     json!({
         "ok": true,
         "chromeBytes": r.chrome_bytes,
@@ -511,11 +542,14 @@ fn memory_report_json(r: &MemoryReport) -> serde_json::Value {
             "gpuCount": b.gpu_count,
             "extensionsBytes": b.extensions_bytes,
             "extensionsCount": b.extensions_count,
+            "extensionProcessBytes": extension_process_bytes,
+            "extensionHelpers": helpers_json,
             "servicesBytes": b.services_bytes,
             "servicesCount": b.services_count,
             "networkServiceBytes": b.network_service_bytes,
             "storageServiceBytes": b.storage_service_bytes,
             "audioServiceBytes": b.audio_service_bytes,
+            "videoCaptureServiceBytes": b.video_capture_service_bytes,
             "renderersBytes": b.renderers_bytes,
             "renderersCount": b.renderers_count,
             "otherBytes": b.other_bytes,
@@ -623,20 +657,66 @@ fn browser_tree_pids(rows: &[ProcLink], self_pid: u32) -> Result<Vec<u32>, Strin
     Ok(tree)
 }
 
+/// Extracts a safe executable basename for a native messaging helper so full paths
+/// (which may include the OS username) and control characters never leave the host.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+fn sanitize_helper_name(argv0: &str) -> String {
+    let base = argv0.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let without_exe = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
+    let mut cleaned = String::with_capacity(without_exe.len().min(64));
+    let mut prev_space = false;
+    for ch in without_exe.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(mapped);
+            prev_space = false;
+        }
+        if cleaned.chars().count() >= 64 {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim().to_string();
+    if trimmed.is_empty() {
+        "extension-helper".to_string()
+    } else {
+        trimmed
+    }
+}
+
 /// Classifies a Chrome process from its command-line arguments.
 /// Extension renderers carry `--extension-process` and are separated from tab renderers
 /// so extension memory is never double-counted with open web tabs.
+/// Native messaging helpers launched by extensions carry a valid `chrome-extension://<id>/`
+/// origin argument without a Chromium `--type=` flag.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 fn classify_process_args<'a, I>(args: I, is_root: bool) -> ProcessCategory
 where
     I: IntoIterator<Item = &'a str>,
 {
+    let mut argv0: Option<&str> = None;
     let mut proc_type: Option<&str> = None;
     let mut is_extension = false;
+    let mut has_extension_origin = false;
     let mut client_id: Option<u32> = None;
     let mut utility_sub_type: Option<&str> = None;
 
-    for arg in args {
+    for (idx, arg) in args.into_iter().enumerate() {
+        if idx == 0 {
+            argv0 = Some(arg);
+        }
         if let Some(val) = arg.strip_prefix("--type=") {
             proc_type = Some(val);
         } else if arg == "--extension-process" {
@@ -645,6 +725,8 @@ where
             client_id = val.parse::<u32>().ok();
         } else if let Some(val) = arg.strip_prefix("--utility-sub-type=") {
             utility_sub_type = Some(val);
+        } else if idx > 0 && is_valid_extension_origin(arg) {
+            has_extension_origin = true;
         }
     }
 
@@ -657,11 +739,20 @@ where
                 Some("network.mojom.NetworkService") => UtilityService::Network,
                 Some("storage.mojom.StorageService") => UtilityService::Storage,
                 Some("audio.mojom.AudioService") => UtilityService::Audio,
+                Some("video_capture.mojom.VideoCaptureService") => UtilityService::VideoCapture,
                 _ => UtilityService::Other,
             };
             ProcessCategory::Utility { service }
         }
         None if is_root => ProcessCategory::Browser,
+        None if has_extension_origin => {
+            let name = sanitize_helper_name(argv0.unwrap_or(""));
+            if name.eq_ignore_ascii_case("cmd") {
+                ProcessCategory::Other
+            } else {
+                ProcessCategory::ExtensionHelper { name }
+            }
+        }
         _ => ProcessCategory::Other,
     }
 }
@@ -792,11 +883,12 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
             chrome_bytes = chrome_bytes.saturating_add(bytes);
             process_count += 1;
             let category = read_linux_process_category(&proc_dir, is_root);
+            let renderer_client_id = match category {
+                ProcessCategory::Renderer { client_id } => client_id,
+                _ => None,
+            };
             breakdown.record(category, bytes);
-            if let ProcessCategory::Renderer {
-                client_id: Some(client_id),
-            } = category
-            {
+            if let Some(client_id) = renderer_client_id {
                 renderers
                     .entry(client_id)
                     .and_modify(|v| *v = v.saturating_add(bytes))
@@ -872,11 +964,12 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
             } else {
                 ProcessCategory::Other
             });
+            let renderer_client_id = match category {
+                ProcessCategory::Renderer { client_id } => client_id,
+                _ => None,
+            };
             breakdown.record(category, footprint);
-            if let ProcessCategory::Renderer {
-                client_id: Some(client_id),
-            } = category
-            {
+            if let Some(client_id) = renderer_client_id {
                 renderers
                     .entry(client_id)
                     .and_modify(|v| *v = v.saturating_add(footprint))
@@ -1363,11 +1456,12 @@ fn collect_memory_report() -> Result<MemoryReport, String> {
                 } else {
                     ProcessCategory::Other
                 });
+                let renderer_client_id = match category {
+                    ProcessCategory::Renderer { client_id } => client_id,
+                    _ => None,
+                };
                 breakdown.record(category, ws_bytes);
-                if let ProcessCategory::Renderer {
-                    client_id: Some(client_id),
-                } = category
-                {
+                if let Some(client_id) = renderer_client_id {
                     // Use PrivateUsage per renderer so shared chrome.dll pages do not inflate every tab.
                     let renderer_bytes = if counters.private_usage > 0 {
                         counters.private_usage as u64
@@ -1575,6 +1669,80 @@ mod tests {
 
         let browser = r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default"#;
         assert_eq!(parse_windows_cmdline_process(browser, true), ProcessCategory::Browser);
+
+        let video = r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --type=utility --utility-sub-type=video_capture.mojom.VideoCaptureService"#;
+        assert_eq!(
+            parse_windows_cmdline_process(video, false),
+            ProcessCategory::Utility {
+                service: UtilityService::VideoCapture
+            }
+        );
+
+        let helper = r#""C:\Users\alice\AppData\Local\1Password\1Password-BrowserSupport.exe" chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/ --parent-window=123"#;
+        assert_eq!(
+            parse_windows_cmdline_process(helper, false),
+            ProcessCategory::ExtensionHelper {
+                name: "1Password-BrowserSupport".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn classifies_extension_native_hosts_and_video_capture_across_platforms() {
+        let mac_helper = [
+            "/Applications/1Password.app/Contents/Library/LoginItems/1Password Browser Helper.app/Contents/MacOS/1Password-BrowserSupport",
+            "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/",
+        ];
+        assert_eq!(
+            classify_process_args(mac_helper, false),
+            ProcessCategory::ExtensionHelper {
+                name: "1Password-BrowserSupport".to_string()
+            }
+        );
+
+        let claude_helper = [
+            "/Applications/Claude.app/Contents/Helpers/chrome-native-host",
+            "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/",
+        ];
+        assert_eq!(
+            classify_process_args(claude_helper, false),
+            ProcessCategory::ExtensionHelper {
+                name: "chrome-native-host".to_string()
+            }
+        );
+
+        // Invalid extension ID must stay Other (never spoofed by arbitrary strings).
+        let invalid = [
+            "/usr/local/bin/some-helper",
+            "chrome-extension://not-a-valid-extension-id/",
+        ];
+        assert_eq!(classify_process_args(invalid, false), ProcessCategory::Other);
+
+        // A utility process is never reclassified as an extension helper even with a decoy arg.
+        let util_with_origin = [
+            "/usr/bin/chrome",
+            "--type=utility",
+            "--utility-sub-type=video_capture.mojom.VideoCaptureService",
+            "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/",
+        ];
+        assert_eq!(
+            classify_process_args(util_with_origin, false),
+            ProcessCategory::Utility {
+                service: UtilityService::VideoCapture
+            }
+        );
+
+        // Sanitized helper name must never leak directory paths or control characters.
+        let weird_path = [
+            "/Users/secret/bin/bad\tname\nhelper.EXE",
+            "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/",
+        ];
+        assert_eq!(
+            classify_process_args(weird_path, false),
+            ProcessCategory::ExtensionHelper {
+                name: "bad name helper".to_string()
+            }
+        );
     }
 
     #[test]
@@ -1584,8 +1752,20 @@ mod tests {
         let mut breakdown = MemoryBreakdown::default();
         breakdown.record(ProcessCategory::Browser, 200_000_000);
         breakdown.record(ProcessCategory::Gpu, 150_000_000);
-        breakdown.record(ProcessCategory::Extension, 120_000_000);
         breakdown.record(ProcessCategory::Extension, 80_000_000);
+        breakdown.record(ProcessCategory::Extension, 120_000_000);
+        breakdown.record(
+            ProcessCategory::ExtensionHelper {
+                name: "1Password-BrowserSupport".to_string(),
+            },
+            58_000_000,
+        );
+        breakdown.record(
+            ProcessCategory::ExtensionHelper {
+                name: "chrome-native-host".to_string(),
+            },
+            2_000_000,
+        );
         breakdown.record(
             ProcessCategory::Utility { service: UtilityService::Network },
             90_000_000,
@@ -1594,12 +1774,16 @@ mod tests {
             ProcessCategory::Utility { service: UtilityService::Audio },
             30_000_000,
         );
+        breakdown.record(
+            ProcessCategory::Utility { service: UtilityService::VideoCapture },
+            72_000_000,
+        );
         breakdown.record(ProcessCategory::Renderer { client_id: Some(9) }, 292_552_704);
         breakdown.record(ProcessCategory::Other, 37_447_296);
 
         let report = MemoryReport {
-            chrome_bytes: 1_000_000_000,
-            process_count: 8,
+            chrome_bytes: 1_132_000_000,
+            process_count: 11,
             system_total_bytes: 16_000_000_000,
             system_available_bytes: 8_000_000_000,
             metric: "pss",
@@ -1610,12 +1794,27 @@ mod tests {
         assert_eq!(encoded["renderers"]["9"], json!(292_552_704));
         assert_eq!(encoded["breakdown"]["browserBytes"], json!(200_000_000));
         assert_eq!(encoded["breakdown"]["gpuBytes"], json!(150_000_000));
-        assert_eq!(encoded["breakdown"]["extensionsBytes"], json!(200_000_000));
-        assert_eq!(encoded["breakdown"]["extensionsCount"], json!(2));
-        assert_eq!(encoded["breakdown"]["servicesBytes"], json!(120_000_000));
-        assert_eq!(encoded["breakdown"]["servicesCount"], json!(2));
+        assert_eq!(encoded["breakdown"]["extensionsBytes"], json!(260_000_000));
+        assert_eq!(encoded["breakdown"]["extensionsCount"], json!(4));
+        assert_eq!(
+            encoded["breakdown"]["extensionProcessBytes"],
+            json!([120_000_000, 80_000_000])
+        );
+        assert_eq!(
+            encoded["breakdown"]["extensionHelpers"],
+            json!([
+                { "name": "1Password-BrowserSupport", "bytes": 58_000_000 },
+                { "name": "chrome-native-host", "bytes": 2_000_000 },
+            ])
+        );
+        assert_eq!(encoded["breakdown"]["servicesBytes"], json!(192_000_000));
+        assert_eq!(encoded["breakdown"]["servicesCount"], json!(3));
         assert_eq!(encoded["breakdown"]["networkServiceBytes"], json!(90_000_000));
         assert_eq!(encoded["breakdown"]["audioServiceBytes"], json!(30_000_000));
+        assert_eq!(
+            encoded["breakdown"]["videoCaptureServiceBytes"],
+            json!(72_000_000)
+        );
         assert_eq!(encoded["breakdown"]["renderersBytes"], json!(292_552_704));
         assert_eq!(encoded["breakdown"]["renderersCount"], json!(1));
         assert_eq!(encoded["breakdown"]["otherBytes"], json!(37_447_296));

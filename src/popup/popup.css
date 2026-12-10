@@ -30,6 +30,7 @@ header { background: var(--navy); color: var(--on-navy); }
   padding: 11px 0 12px;
   border-top: 1px solid #405a7c;
   --seg-tabs: #7cc0ff;
+  --seg-incognito: #f48fb1;
   --seg-ext: #f6b656;
   --seg-browser: #5dd3b6;
   --seg-gpu: #c49bff;
@@ -95,16 +96,51 @@ header { background: var(--navy); color: var(--on-navy); }
 .bd-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--pale-blue); }
 .bd-sub { color: #82a0c7; font-size: 11px; }
 .bd-val { font-weight: 600; color: var(--on-navy); white-space: nowrap; }
-.bd-hint {
+.bd-details-list {
   margin-top: 7px;
   padding-top: 6px;
   border-top: 1px solid #243d60;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: #9bb5d6;
+  font-variant-numeric: tabular-nums;
+}
+.bd-detail-line {
+  display: flex;
+  gap: 6px;
+  line-height: 1.35;
+}
+.bd-detail-label {
+  color: #82a0c7;
+  flex: none;
+}
+.bd-detail-value {
+  color: var(--on-navy);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bd-hint-stack {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid #243d60;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bd-hint {
   font-size: 11px;
   color: #8aa7cc;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.bd-hint-note {
+  font-size: 11px;
+  color: #9bb5d6;
+  line-height: 1.35;
 }
 .bd-hint kbd {
   font: inherit;

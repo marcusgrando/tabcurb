@@ -1132,12 +1132,18 @@ test("get_status returns resolved Chrome memory breakdown from Local Companion",
       get: async (id: number) => tabs[id - 1],
     });
 
-    const status = (await message({ type: "get_status" })) as { memoryBreakdown: Record<string, number> | null };
+    const status = (await message({ type: "get_status" })) as { memoryBreakdown: Record<string, unknown> | null };
     expect(status.memoryBreakdown).toEqual({
       tabsBytes: 600 * MiB,
       tabsCount: 2,
+      incognitoBytes: 0,
+      incognitoLoadedCount: 0,
+      incognitoTotalCount: 0,
+      incognitoAccess: false,
       extensionsBytes: 450 * MiB,
       extensionsCount: 5,
+      extensionProcessBytes: [],
+      extensionHelpers: [],
       browserBytes: 400 * MiB,
       browserCount: 1,
       gpuBytes: 300 * MiB,
@@ -1147,8 +1153,172 @@ test("get_status returns resolved Chrome memory breakdown from Local Companion",
       networkServiceBytes: 80 * MiB,
       storageServiceBytes: 40 * MiB,
       audioServiceBytes: 30 * MiB,
+      videoCaptureServiceBytes: 0,
       otherBytes: 100 * MiB,
+      otherRenderersCount: 1,
+      otherRendererProcessBytes: [100 * MiB],
     });
+  } finally {
+    restore();
+  }
+});
+
+test("incognito tabs are measured in aggregate only and never listed, persisted, mutated, or auto-evicted", async () => {
+  const { listeners, tabs, localData, sessionData, trustedSender, restore } = await worker();
+  const MiB = 1024 ** 2;
+  const message = (body: unknown) => new Promise(resolve => listeners.message!(body, trustedSender, resolve));
+  const discardedIds: number[] = [];
+  const removedIds: number[] = [];
+  const incognitoLoaded = {
+    id: 901,
+    windowId: 99,
+    index: 0,
+    url: "https://private-bank.example.test/secret",
+    title: "Private Secret Tab",
+    active: false,
+    audible: false,
+    pinned: false,
+    discarded: false,
+    incognito: true,
+    status: "complete",
+  };
+  const incognitoSleeping = {
+    id: 902,
+    windowId: 99,
+    index: 1,
+    url: "https://private-mail.example.test/inbox",
+    title: "Private Sleeping Tab",
+    active: false,
+    audible: false,
+    pinned: false,
+    discarded: true,
+    incognito: true,
+    status: "complete",
+  };
+  const allTabs = [...tabs, incognitoLoaded, incognitoSleeping];
+  try {
+    localData["tabCurb.folderSyncOptedIn"] = true;
+    tabs[0]!.active = true;
+    tabs[2]!.discarded = true;
+    Object.assign(chrome, {
+      extension: { isAllowedIncognitoAccess: async () => true },
+      permissions: { contains: async (p: { permissions?: string[] }) => Boolean(p.permissions?.includes("nativeMessaging")) },
+      webNavigation: {
+        getAllFrames: async ({ tabId }: { tabId: number }) => {
+          if (tabId === 1) return [{ frameId: 0, processId: 10, documentLifecycle: "active" }];
+          if (tabId === 2) return [{ frameId: 0, processId: 11, documentLifecycle: "active" }];
+          if (tabId === 901) return [{ frameId: 0, processId: 20, documentLifecycle: "active" }];
+          return [];
+        },
+      },
+    });
+    Object.assign(chrome.runtime, {
+      sendNativeMessage: async () => ({
+        ok: true,
+        chromeBytes: 2500 * MiB,
+        processCount: 14,
+        systemTotalBytes: 4 * 1024 ** 3, // Forces over-budget sweeps
+        systemAvailableBytes: 1 * 1024 ** 3,
+        metric: "phys_footprint",
+        renderers: { "10": 350 * MiB, "11": 250 * MiB, "20": 520 * MiB, "30": 80 * MiB },
+        breakdown: {
+          browserBytes: 400 * MiB,
+          browserCount: 1,
+          gpuBytes: 300 * MiB,
+          gpuCount: 1,
+          extensionsBytes: 450 * MiB,
+          extensionsCount: 5,
+          extensionProcessBytes: [286 * MiB, 104 * MiB],
+          extensionHelpers: [{ name: "1Password-BrowserSupport", bytes: 60 * MiB }],
+          servicesBytes: 150 * MiB,
+          servicesCount: 4,
+          networkServiceBytes: 50 * MiB,
+          storageServiceBytes: 20 * MiB,
+          audioServiceBytes: 10 * MiB,
+          videoCaptureServiceBytes: 70 * MiB,
+          renderersBytes: 1200 * MiB,
+          renderersCount: 4,
+          otherBytes: 0,
+          otherCount: 0,
+        },
+      }),
+    });
+    Object.assign(chrome.tabs, {
+      query: async () => allTabs,
+      get: async (id: number) => allTabs.find(t => t.id === id),
+      discard: async (id: number) => {
+        discardedIds.push(id);
+        const target = allTabs.find(t => t.id === id);
+        if (target) target.discarded = true;
+        return target;
+      },
+      remove: async (id: number) => { removedIds.push(id); },
+    });
+
+    // Activating an incognito tab must not write its windowId/tabId to session or local storage.
+    await listeners.activated!({ tabId: 901, windowId: 99 });
+    expect(JSON.stringify(localData)).not.toContain("private-bank");
+    expect(JSON.stringify(localData)).not.toContain("901");
+    expect(JSON.stringify(sessionData)).not.toContain("private-bank");
+    expect(JSON.stringify(sessionData)).not.toContain("901");
+    expect(JSON.stringify(sessionData)).not.toContain('"99"');
+
+    // Status exposes aggregate incognito RAM and counts only — never incognito URLs, titles, or tab entries.
+    const status = (await message({ type: "get_status" })) as {
+      openTabs: Array<{ id: number; url: string; title: string }>;
+      loadedCount: number;
+      discardedCount: number;
+      memoryBreakdown: Record<string, unknown> | null;
+    };
+    expect(status.openTabs.map(t => t.id)).not.toContain(901);
+    expect(status.openTabs.map(t => t.id)).not.toContain(902);
+    expect(JSON.stringify(status)).not.toContain("private-bank");
+    expect(JSON.stringify(status)).not.toContain("Private Secret");
+    expect(status.memoryBreakdown).toEqual({
+      tabsBytes: 600 * MiB,
+      tabsCount: 2,
+      incognitoBytes: 520 * MiB,
+      incognitoLoadedCount: 1,
+      incognitoTotalCount: 2,
+      incognitoAccess: true,
+      extensionsBytes: 450 * MiB,
+      extensionsCount: 5,
+      extensionProcessBytes: [286 * MiB, 104 * MiB],
+      extensionHelpers: [{ name: "1Password-BrowserSupport", bytes: 60 * MiB }],
+      browserBytes: 400 * MiB,
+      browserCount: 1,
+      gpuBytes: 300 * MiB,
+      gpuCount: 1,
+      servicesBytes: 150 * MiB,
+      servicesCount: 4,
+      networkServiceBytes: 50 * MiB,
+      storageServiceBytes: 20 * MiB,
+      audioServiceBytes: 10 * MiB,
+      videoCaptureServiceBytes: 70 * MiB,
+      otherBytes: 80 * MiB,
+      otherRenderersCount: 1,
+      otherRendererProcessBytes: [80 * MiB],
+    });
+
+    // Over-budget automatic sweeps must never discard incognito tabs.
+    await message({ type: "discard_idle_now" });
+    expect(discardedIds).not.toContain(901);
+
+    // Manual tab mutations and form observer access must fail closed for incognito tabs.
+    expect(await message({ type: "discard_tab", tabId: 901 })).toEqual({ ok: false });
+    expect(await message({ type: "toggle_keep_tab", tabId: 901 })).toEqual({ ok: false });
+    expect(await message({ type: "close_tab", tabId: 901 })).toEqual({ ok: false });
+    expect(removedIds).not.toContain(901);
+    const formAccess = await new Promise(resolve =>
+      listeners.message!("tabcurb-form-access", { id: chrome.runtime.id, tab: { incognito: true } }, resolve),
+    );
+    expect(formAccess).toBe(false);
+
+    // Zero incognito leakage anywhere in persisted storage.
+    expect(JSON.stringify(localData)).not.toContain("private-bank");
+    expect(JSON.stringify(localData)).not.toContain("901");
+    expect(JSON.stringify(sessionData)).not.toContain("private-bank");
+    expect(JSON.stringify(sessionData)).not.toContain("901");
   } finally {
     restore();
   }

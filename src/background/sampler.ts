@@ -136,7 +136,7 @@ export async function sampleTabWeights(
 // Session storage has a quota. Closed tabs never come back with the same id.
 async function withoutClosedTabs(cache: Record<string, TabWeightSample>): Promise<Record<string, TabWeightSample>> {
   try {
-    const open = new Set((await chrome.tabs.query({})).map(tab => String(tab.id)));
+    const open = new Set((await chrome.tabs.query({})).filter(tab => !tab.incognito).map(tab => String(tab.id)));
     return Object.fromEntries(Object.entries(cache).filter(([id]) => open.has(id)));
   } catch {
     return cache;

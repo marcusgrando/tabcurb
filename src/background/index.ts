@@ -55,8 +55,10 @@ import {
 } from "./memory.ts";
 import {
   computeChromeMemoryBreakdown,
+  measureIncognitoProcessMemory,
   measureTabProcessMemory,
   mergeProcessMemorySamples,
+  type IncognitoProcessMemory,
   type TabProcessMemory,
 } from "./process-memory.ts";
 import {
@@ -749,13 +751,29 @@ async function buildStatus(includeTabs = true): Promise<StatusPayload> {
           ? await loadCachedWeights(now)
           : new Map<number, TabWeightSample>();
   let processMemory = new Map<number, TabProcessMemory>();
+  const matchedNormalProcessIds = new Set<string>();
+  let incognitoMemory: IncognitoProcessMemory | undefined;
+  let incognitoAccess = false;
   if (memory?.renderers) {
     const protectedIds = new Set(
       tabs.filter((t) => isTabProtected(t, config, weights.get(t.id), uploadingTabIds.has(t.id))).map((t) => t.id),
     );
-    processMemory = await measureTabProcessMemory(tabs, memory.renderers, protectedIds);
+    processMemory = await measureTabProcessMemory(tabs, memory.renderers, protectedIds, matchedNormalProcessIds);
     if (processMemory.size > 0) {
       weights = mergeProcessMemorySamples(weights, processMemory, now);
+    }
+  }
+  if (memory?.source === "native_host" && memory.breakdown) {
+    incognitoAccess =
+      typeof chrome.extension?.isAllowedIncognitoAccess === "function"
+        ? await chrome.extension.isAllowedIncognitoAccess().catch(() => false)
+        : false;
+    if (incognitoAccess) {
+      const rawTabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
+      const incognitoRefs = rawTabs
+        .filter((t): t is chrome.tabs.Tab & { id: number } => Boolean(t.incognito) && typeof t.id === "number")
+        .map((t) => ({ id: t.id, discarded: Boolean(t.discarded) }));
+      incognitoMemory = await measureIncognitoProcessMemory(incognitoRefs, memory.renderers, matchedNormalProcessIds);
     }
   }
 
@@ -853,7 +871,12 @@ async function buildStatus(includeTabs = true): Promise<StatusPayload> {
 
   const memoryBreakdown =
     memory?.source === "native_host" && memory.breakdown
-      ? computeChromeMemoryBreakdown(memory.breakdown, processMemory, loadedCount)
+      ? computeChromeMemoryBreakdown(memory.breakdown, processMemory, loadedCount, {
+          renderers: memory.renderers,
+          matchedNormalProcessIds,
+          incognito: incognitoMemory,
+          incognitoAccess,
+        })
       : null;
 
   return {
@@ -933,11 +956,11 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
-  markStartupTabTouched(tabId);
-  const activeCacheUpdate = enqueueActivityUpdate(() => updateCachedActiveTab(windowId, tabId));
   try {
     const tab = await chrome.tabs.get(tabId);
     if (tab.incognito) return;
+    markStartupTabTouched(tabId);
+    const activeCacheUpdate = enqueueActivityUpdate(() => updateCachedActiveTab(windowId, tabId));
     const url = tab.url ?? tab.pendingUrl;
     await activeCacheUpdate;
     await enqueueActivityUpdate(async () => {
@@ -1127,6 +1150,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 chrome.runtime.onMessage.addListener((message: BackgroundMessage | string, sender, sendResponse) => {
   if (message === "tabcurb-form-access") {
     if (!chrome.runtime?.id || sender.id !== chrome.runtime.id) return false;
+    if (sender.tab?.incognito) {
+      sendResponse(false);
+      return false;
+    }
     void Promise.all([loadConfig(), hasHostAccessPermission(), privateStorage])
       .then(([config, access]) => sendResponse(config.protectUnsavedForms && access))
       .catch(() => sendResponse(false));
@@ -1154,6 +1181,12 @@ async function handleMessage(message: BackgroundMessage): Promise<unknown> {
       }
     case "toggle_keep_tab": {
       if (!isPositiveInt(message.tabId)) return { ok: false, error: "Invalid tabId." };
+      try {
+        const target = await chrome.tabs.get(message.tabId);
+        if (target.incognito) return { ok: false };
+      } catch {
+        return { ok: false };
+      }
       const kept = await enqueueActivityUpdate(async () => {
         const nextKept = await toggleKeptTabId(message.tabId);
         await updateCachedTabKept(message.tabId, nextKept);
@@ -1175,7 +1208,7 @@ async function handleMessage(message: BackgroundMessage): Promise<unknown> {
       if (!isPositiveInt(message.tabId)) return { ok: false, error: "Invalid tabId." };
       try {
         const [raw, keptIds] = await Promise.all([chrome.tabs.get(message.tabId), loadKeptTabIds()]);
-        if (raw.pinned || keptIds.has(message.tabId)) {
+        if (raw.incognito || raw.pinned || keptIds.has(message.tabId)) {
           return { ok: false };
         }
         await chrome.tabs.remove(message.tabId);

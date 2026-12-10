@@ -4,7 +4,7 @@
   "version": "0.12.1",
   "description": "Strict Chrome memory budget, banded tab discarding, fast startup, and conflict-free session backup.",
   "homepage_url": "https://github.com/marcusgrando/tabcurb",
-  "incognito": "not_allowed",
+  "incognito": "spanning",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

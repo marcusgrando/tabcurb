@@ -700,7 +700,10 @@ export function reconcileUploadObserver(): Promise<void> {
         const openTabs = await chrome.tabs.query({}).catch(() => null);
         if (openTabs) {
           const openIds = new Set(
-            openTabs.map((t) => t.id).filter((id): id is number => typeof id === "number" && Number.isFinite(id)),
+            openTabs
+              .filter((t) => !t.incognito)
+              .map((t) => t.id)
+              .filter((id): id is number => typeof id === "number" && Number.isFinite(id)),
           );
           const pruned = pruneUploadState(loaded, now, openIds);
           if (pruned !== loaded) await saveState(pruned, loaded);

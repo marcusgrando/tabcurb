@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   attributeRendererMemory,
   computeChromeMemoryBreakdown,
+  measureIncognitoProcessMemory,
   measureTabProcessMemory,
   mergeProcessMemorySamples,
   type FrameProcessInfo,
@@ -251,7 +252,7 @@ describe("measureTabProcessMemory and mergeProcessMemorySamples", () => {
     });
   });
 
-  test("computeChromeMemoryBreakdown partitions renderers into open tabs vs other renderers and clamps cleanly", () => {
+  test("computeChromeMemoryBreakdown partitions renderers into open tabs, incognito, and other renderers with top sizes", () => {
     const raw = {
       browserBytes: 490 * MiB,
       browserCount: 1,
@@ -259,26 +260,53 @@ describe("measureTabProcessMemory and mergeProcessMemorySamples", () => {
       gpuCount: 1,
       extensionsBytes: 640 * MiB,
       extensionsCount: 7,
+      extensionProcessBytes: [286 * MiB, 198 * MiB],
+      extensionHelpers: [{ name: "1Password-BrowserSupport", bytes: 58 * MiB }],
       servicesBytes: 220 * MiB,
       servicesCount: 5,
       networkServiceBytes: 110 * MiB,
       storageServiceBytes: 65 * MiB,
       audioServiceBytes: 45 * MiB,
-      renderersBytes: 1270 * MiB,
-      renderersCount: 19,
+      videoCaptureServiceBytes: 72 * MiB,
+      renderersBytes: 1970 * MiB,
+      renderersCount: 6,
       otherBytes: 30 * MiB,
       otherCount: 2,
+    };
+    const renderers = {
+      "10": 700 * MiB,
+      "11": 420 * MiB,
+      "20": 500 * MiB,
+      "21": 200 * MiB,
+      "30": 95 * MiB,
+      "31": 55 * MiB,
     };
     const procMap = new Map([
       [1, { processMemoryBytes: 700 * MiB, reclaimableProcessBytes: 700 * MiB, sharedProcessTabs: 1, sharedProcessTotalBytes: 700 * MiB, pinnedByProtectedPeer: false }],
       [2, { processMemoryBytes: 420 * MiB, reclaimableProcessBytes: 420 * MiB, sharedProcessTabs: 1, sharedProcessTotalBytes: 420 * MiB, pinnedByProtectedPeer: false }],
     ]);
-    const result = computeChromeMemoryBreakdown(raw, procMap, 2);
+    const result = computeChromeMemoryBreakdown(raw, procMap, 2, {
+      renderers,
+      matchedNormalProcessIds: new Set(["10", "11"]),
+      incognito: {
+        bytes: 700 * MiB,
+        loadedTabs: 2,
+        totalTabs: 3,
+        matchedProcessIds: new Set(["20", "21"]),
+      },
+      incognitoAccess: true,
+    });
     expect(result).toEqual({
       tabsBytes: 1120 * MiB,
       tabsCount: 2,
+      incognitoBytes: 700 * MiB,
+      incognitoLoadedCount: 2,
+      incognitoTotalCount: 3,
+      incognitoAccess: true,
       extensionsBytes: 640 * MiB,
       extensionsCount: 7,
+      extensionProcessBytes: [286 * MiB, 198 * MiB],
+      extensionHelpers: [{ name: "1Password-BrowserSupport", bytes: 58 * MiB }],
       browserBytes: 490 * MiB,
       browserCount: 1,
       gpuBytes: 410 * MiB,
@@ -288,15 +316,66 @@ describe("measureTabProcessMemory and mergeProcessMemorySamples", () => {
       networkServiceBytes: 110 * MiB,
       storageServiceBytes: 65 * MiB,
       audioServiceBytes: 45 * MiB,
-      otherBytes: 180 * MiB, // (1270 - 1120) unmatched renderers + 30 other helpers
+      videoCaptureServiceBytes: 72 * MiB,
+      otherBytes: 180 * MiB, // (1970 - 1120 - 700) unmatched renderers + 30 other helpers
+      otherRenderersCount: 2,
+      otherRendererProcessBytes: [95 * MiB, 55 * MiB],
     });
 
-    // Windows PrivateUsage can occasionally exceed WorkingSet; tabsBytes must clamp so otherBytes never goes negative.
+    // Windows PrivateUsage can occasionally exceed WorkingSet; tabsBytes and incognitoBytes must clamp so otherBytes never goes negative.
     const overAttributed = new Map([
-      [1, { processMemoryBytes: 1500 * MiB, reclaimableProcessBytes: 1500 * MiB, sharedProcessTabs: 1, sharedProcessTotalBytes: 1500 * MiB, pinnedByProtectedPeer: false }],
+      [1, { processMemoryBytes: 2100 * MiB, reclaimableProcessBytes: 2100 * MiB, sharedProcessTabs: 1, sharedProcessTotalBytes: 2100 * MiB, pinnedByProtectedPeer: false }],
     ]);
-    const clamped = computeChromeMemoryBreakdown(raw, overAttributed, 1);
-    expect(clamped.tabsBytes).toBe(1270 * MiB);
+    const clamped = computeChromeMemoryBreakdown(raw, overAttributed, 1, {
+      incognito: {
+        bytes: 500 * MiB,
+        loadedTabs: 1,
+        totalTabs: 1,
+        matchedProcessIds: new Set(["20"]),
+      },
+      incognitoAccess: true,
+    });
+    expect(clamped.tabsBytes).toBe(1970 * MiB);
+    expect(clamped.incognitoBytes).toBe(0);
     expect(clamped.otherBytes).toBe(30 * MiB);
+  });
+
+  test("measureIncognitoProcessMemory attributes unique incognito renderer bytes without overlapping normal renderers", async () => {
+    const queried: number[] = [];
+    (globalThis as { chrome?: unknown }).chrome = {
+      webNavigation: {
+        getAllFrames: async ({ tabId }: { tabId: number }) => {
+          queried.push(tabId);
+          if (tabId === 100) {
+            return [
+              { frameId: 0, processId: 20, documentLifecycle: "active" },
+              { frameId: 1, processId: 21, documentLifecycle: "active" },
+              { frameId: 2, processId: 10, documentLifecycle: "active" }, // excluded normal pid
+              { frameId: 3, processId: 22, documentLifecycle: "pending_deletion" },
+            ];
+          }
+          if (tabId === 101) {
+            // Shares renderer 20 with tab 100; must only be counted once.
+            return [{ frameId: 0, processId: 20, documentLifecycle: "active" }];
+          }
+          return [];
+        },
+      },
+    };
+
+    const res = await measureIncognitoProcessMemory(
+      [
+        { id: 100, discarded: false },
+        { id: 101, discarded: false },
+        { id: 102, discarded: true },
+      ],
+      { "10": 100 * MiB, "20": 520 * MiB, "21": 50 * MiB, "22": 99 * MiB },
+      new Set(["10"]),
+    );
+    expect(queried).toEqual([100, 101]);
+    expect(res.bytes).toBe(570 * MiB);
+    expect(res.loadedTabs).toBe(2);
+    expect(res.totalTabs).toBe(3);
+    expect([...res.matchedProcessIds].sort()).toEqual(["20", "21"]);
   });
 });

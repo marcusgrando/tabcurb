@@ -189,7 +189,13 @@ try {
   await popup.setViewportSize({ width: 360, height: 600 });
   assert.ok(await popup.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 
-  await search.press("Enter");
+  // Pressing Enter activates the selected tab and immediately closes the popup,
+  // which can close the target before Playwright finishes the keyup round-trip.
+  const popupClosed = popup.waitForEvent("close");
+  await search.press("Enter").catch((err) => {
+    if (!/Target page, context or browser has been closed/i.test(String(err))) throw err;
+  });
+  await popupClosed;
   await options.waitForFunction(async () => {
     const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
     return active?.url === "https://work.example.test/3" && !active.discarded;

@@ -140,6 +140,7 @@ describe("multi-device single-writer folder sync integration", () => {
         },
       },
       runtime: {
+        getManifest: () => ({ version: "1.2.3" }),
         sendNativeMessage: async (_host: string, payload: Record<string, unknown>) => {
           if (!hostOnline) return null;
           const cmd = payload.cmd as string;

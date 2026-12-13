@@ -625,10 +625,14 @@ function setStepDone(stepEl: HTMLElement, stepNumber: string, done: boolean): vo
   if (badge) badge.textContent = done ? "\u2713" : stepNumber;
 }
 
-function needsMacMigration(): boolean {
-  return detectHostOs() === "mac" && hasNativePerm && Boolean(lastSyncStatus?.hostConnected) &&
-    !lastSyncStatus?.supportsSparkle && !lastSyncStatus?.hostOutdated;
+function needsCompanionMigration(): boolean {
+  if (!hasNativePerm || !lastSyncStatus?.hostConnected || lastSyncStatus.hostOutdated) return false;
+  const os = detectHostOs();
+  if (os === "chromeos") return false;
+  return lastSyncStatus.hostUpdateAvailable === true || (os === "mac" && !lastSyncStatus.supportsSparkle);
 }
+
+const migrationHint = "Run the command above once so the Companion updates after the extension.";
 
 function renderSetupCard(): void {
   setupCardEl.classList.toggle("hidden", !setupVisible);
@@ -636,7 +640,8 @@ function renderSetupCard(): void {
 
   const isChromeOs = detectHostOs() === "chromeos";
   const companionReady = !isChromeOs && hasNativePerm && Boolean(lastSyncStatus?.hostConnected) && !lastSyncStatus?.hostOutdated;
-  const migrated = companionReady && !needsMacMigration();
+  const needsMigration = needsCompanionMigration();
+  const migrated = companionReady && !needsMigration;
   setStepDone(setupStepNative, "1", migrated);
   setupNativeGuide.classList.toggle("hidden", migrated || isChromeOs);
   setupNativeActions.classList.toggle("hidden", migrated || isChromeOs);
@@ -654,9 +659,9 @@ function renderSetupCard(): void {
     btnSetupNative.textContent = "Retry";
     setupNativeStatus.textContent = setupNativeError;
     setupNativeStatus.className = "status-text err";
-  } else if (needsMacMigration()) {
+  } else if (needsMigration) {
     btnSetupNative.textContent = "Test connection";
-    setupNativeStatus.textContent = "Connected. Run the command once to enable automatic updates. Your settings and backups stay in place.";
+    setupNativeStatus.textContent = `Connected. ${migrationHint} Your settings and backups stay in place.`;
     setupNativeStatus.className = "status-text";
   } else if (lastSyncStatus?.hostOutdated) {
     btnSetupNative.textContent = "Retry";
@@ -766,8 +771,8 @@ function renderNativeStatus(): void {
   }
   if (lastSyncStatus?.hostConnected) {
     const versionPart = lastSyncStatus.hostVersion ? `v${lastSyncStatus.hostVersion}` : "connected";
-    if (needsMacMigration()) {
-      nativeStatus.textContent = `Connected (${versionPart}). Run the command above once to switch to TabCurb.app and enable automatic updates.`;
+    if (needsCompanionMigration()) {
+      nativeStatus.textContent = `Connected (${versionPart}). ${migrationHint}`;
       nativeStatus.className = "status-text";
       return;
     }
@@ -776,12 +781,6 @@ function renderNativeStatus(): void {
         lastSyncStatus.lastError ??
         `Connected (${versionPart}), but this companion is outdated. Run the command above to upgrade.`;
       nativeStatus.className = "status-text err";
-      return;
-    }
-    if (lastSyncStatus.hostUpdateAvailable && lastSyncStatus.recommendedHostVersion) {
-      nativeStatus.textContent =
-        `Connected: tabcurb-host ${versionPart}. Companion v${lastSyncStatus.recommendedHostVersion}+ is available. Run the command above to update.`;
-      nativeStatus.className = "status-text";
       return;
     }
     nativeStatus.textContent = `Connected: tabcurb-host ${versionPart}.`;
@@ -1579,7 +1578,7 @@ async function init(): Promise<void> {
   renderUpdateCheckStatus(status);
   // Load sync status and device identity before rendering snapshots so ownership and grouping are accurate.
   await Promise.all([refreshPermissionsUI(), refreshSyncUI()]);
-  if (storedSetup[SETUP_PENDING_KEY] === undefined && needsMacMigration()) {
+  if (storedSetup[SETUP_PENDING_KEY] === undefined && needsCompanionMigration()) {
     setupVisible = true;
   }
   await refreshSnapshotsUI();
@@ -1595,17 +1594,15 @@ function renderUpdateCheckStatus(status: StatusPayload): void {
     latestAvailableVersion = null;
     checkUpdatesRow.classList.add("hidden");
     btnCopyUpdateOpt.classList.add("hidden");
+    const companionHint = "After Quick setup, the Local Companion updates when the new extension first uses it.";
     if (management === "admin") {
-      updateCheckHint.textContent =
-        "Extension updates are managed by your administrator. When installed, prebuilt Local Companion releases update automatically in the background.";
+      updateCheckHint.textContent = `Your administrator updates the extension. ${companionHint}`;
       updateCheckStatus.textContent = `Managed by your administrator (installed v${version}).`;
     } else if (management === "store") {
-      updateCheckHint.textContent =
-        "Extension updates are delivered automatically by the Chrome Web Store. When installed, prebuilt Local Companion releases update automatically in the background.";
+      updateCheckHint.textContent = `The Chrome Web Store updates the extension automatically. ${companionHint}`;
       updateCheckStatus.textContent = `Managed by Chrome Web Store (installed v${version}).`;
     } else {
-      updateCheckHint.textContent =
-        "Extension updates are managed externally. When installed, prebuilt Local Companion releases update automatically in the background.";
+      updateCheckHint.textContent = `An external service updates the extension. ${companionHint}`;
       updateCheckStatus.textContent = `Managed externally (installed v${version}).`;
     }
     updateCheckStatus.className = "status-text";

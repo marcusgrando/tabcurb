@@ -16,9 +16,8 @@ const MAX_MESSAGE_LEN: usize = 2 * 1024 * 1024;
 const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Native messaging protocol contract:
-/// `tabcurb-host` self-updates independently of the Chrome extension, and Chrome Web Store updates
-/// the extension independently of the host. Every change here MUST remain strictly backward- and
-/// forward-compatible:
+/// The first updated profile can upgrade the shared host. Other profiles may still run older
+/// extensions, and older hosts remain in use until Quick setup. Keep both directions compatible.
 /// - Never remove, rename, or change the meaning of existing `cmd` names, request fields, response
 ///   fields, or `capabilities` entries.
 /// - Every new request field must be optional (`#[serde(default)]`).
@@ -27,6 +26,12 @@ const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Deserialize)]
 struct NativeRequest {
     cmd: String,
+    #[serde(
+        default,
+        rename = "extensionVersion",
+        deserialize_with = "updater::extension_version"
+    )]
+    extension_version: Option<updater::ExtensionVersion>,
     #[serde(default, rename = "deviceId")]
     device_id: Option<String>,
     #[serde(default, rename = "targetDeviceId")]
@@ -164,12 +169,15 @@ struct MemoryReport {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.iter().any(|a| a == "--version") {
-        println!("tabcurb-host {HOST_VERSION}");
+    if args.get(1).is_some_and(|a| a == "--self-update") {
+        if let Err(err) = updater::run_self_update(&args[2..]) {
+            eprintln!("Companion update failed: {err}");
+            std::process::exit(1);
+        }
         return;
     }
-    if args.iter().any(|a| a == "--self-update") {
-        updater::run_self_update(HOST_VERSION);
+    if args.iter().any(|a| a == "--version") {
+        println!("tabcurb-host {HOST_VERSION}");
         return;
     }
     if args.iter().any(|a| a == "--apply-update") {
@@ -194,8 +202,7 @@ fn main() {
         return;
     }
 
-    let mut handled_any = false;
-    let mut skip_self_update = false;
+    let mut update_target = None;
     {
         let stdin = io::stdin();
         let stdout = io::stdout();
@@ -209,20 +216,20 @@ fn main() {
                 return;
             }
         } {
-            let (response, uninstalled) = handle_request_with_flags(&msg);
+            let (response, action) = handle_request_with_flags(&msg);
             if write_native_message(&mut writer, &response).is_err() {
                 return;
             }
-            handled_any = true;
-            if uninstalled {
-                skip_self_update = true;
-                break;
+            match action {
+                AfterRequest::Uninstalled => return,
+                AfterRequest::Update(version) => update_target = Some(version),
+                AfterRequest::None => {}
             }
         }
     }
 
-    if handled_any && !skip_self_update {
-        updater::maybe_schedule_self_update();
+    if let Some(version) = update_target {
+        updater::maybe_schedule_self_update(version);
     }
 }
 
@@ -390,15 +397,39 @@ fn handle_request(payload: &str) -> String {
     handle_request_with_flags(payload).0
 }
 
-fn handle_request_with_flags(payload: &str) -> (String, bool) {
+#[derive(Debug, PartialEq, Eq)]
+enum AfterRequest {
+    None,
+    Update(updater::ExtensionVersion),
+    Uninstalled,
+}
+
+fn handle_request_with_flags(payload: &str) -> (String, AfterRequest) {
     let req: NativeRequest = match serde_json::from_str(payload) {
         Ok(r) => r,
-        Err(err) => return (format_error_json(&format!("invalid request JSON: {err}")), false),
+        Err(err) => {
+            return (
+                format_error_json(&format!("invalid request JSON: {err}")),
+                AfterRequest::None,
+            )
+        }
     };
     let is_uninstall = req.cmd == "uninstall_host";
+    let version = req.extension_version;
     match dispatch_request(req) {
-        Ok(value) => (value.to_string(), is_uninstall),
-        Err(err) => (format_error_json(&err), false),
+        Ok(value) => {
+            let action = if is_uninstall {
+                AfterRequest::Uninstalled
+            } else if value["ok"] == true {
+                version
+                    .filter(|v| v.is_newer_than_host())
+                    .map_or(AfterRequest::None, AfterRequest::Update)
+            } else {
+                AfterRequest::None
+            };
+            (value.to_string(), action)
+        }
+        Err(err) => (format_error_json(&err), AfterRequest::None),
     }
 }
 
@@ -2035,8 +2066,82 @@ mod tests {
     }
 
     #[test]
+    fn extension_version_accepts_only_canonical_three_part_chrome_versions() {
+        let request = |version: serde_json::Value| {
+            serde_json::from_value::<NativeRequest>(
+                json!({"cmd": "ping", "extensionVersion": version}),
+            )
+        };
+        for invalid in [
+            json!(null),
+            json!(123),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!("0.0.0"),
+            json!("1.2"),
+            json!("1.2.3.4"),
+            json!("1.2.3\n"),
+            json!(" 1.2.3"),
+            json!("v1.2.3"),
+            json!("1.02.3"),
+            json!("+1.2.3"),
+            json!("1.2.3-beta"),
+            json!("65536.0.0"),
+            json!("1.2.3/../4.5.6"),
+        ] {
+            assert!(request(invalid.clone()).is_err(), "accepted {invalid}");
+        }
+        for n in 1..=255u16 {
+            let version = format!("{}.{}.{}", n - 1, n * 257, n);
+            assert!(request(json!(version)).is_ok());
+        }
+        for byte in 0..=127u8 {
+            for index in 0..5 {
+                let mut candidate = String::from("1.2.3");
+                candidate.replace_range(index..=index, &char::from(byte).to_string());
+                let valid = if index % 2 == 0 {
+                    byte.is_ascii_digit()
+                } else {
+                    byte == b'.'
+                };
+                assert_eq!(request(json!(candidate)).is_ok(), valid, "{candidate:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_successful_calls_from_a_newer_profile_schedule_its_exact_version() {
+        let action = |payload: &str| handle_request_with_flags(payload).1;
+        for cmd in ["ping", "sync_get_status"] {
+            assert_eq!(
+                action(&json!({ "cmd": cmd }).to_string()),
+                AfterRequest::None
+            );
+            for old in ["0.0.1", HOST_VERSION] {
+                let request = json!({ "cmd": cmd, "extensionVersion": old });
+                assert_eq!(action(&request.to_string()), AfterRequest::None);
+            }
+            let request = json!({ "cmd": cmd, "extensionVersion": "42.7.11" });
+            assert_eq!(
+                action(&request.to_string()),
+                AfterRequest::Update("42.7.11".parse().unwrap())
+            );
+        }
+        assert_eq!(
+            action(r#"{"cmd":"sync_write","extensionVersion":"42.7.11"}"#),
+            AfterRequest::None
+        );
+        assert_eq!(
+            action(r#"{"cmd":"ping","extensionVersion":"v42.7.11"}"#),
+            AfterRequest::None
+        );
+    }
+
+    #[test]
     fn protocol_stays_backward_compatible_for_self_updating_host() {
-        assert!(updater::parse_semver(HOST_VERSION).is_some());
+        assert!(HOST_VERSION.parse::<updater::ExtensionVersion>().is_ok());
 
         // Older extensions send bare commands without newer optional fields, and newer extensions
         // may send unknown fields that an older host must ignore.

@@ -27,7 +27,9 @@ Session snapshots are gated on Folder Sync. If you install the optional Local Co
 
 Chrome or your administrator handles extension updates for Chrome Web Store and enterprise installs. Unpacked developer installs can check `https://api.github.com/repos/marcusgrando/tabcurb/releases/latest` once a day. Settings lets you turn this off.
 
-The optional Companion checks for updates separately. On macOS, TabCurb.app uses Sparkle to request the signed feed at `https://github.com/marcusgrando/tabcurb/releases/download/sparkle/appcast.xml` and download updates from GitHub Releases. On Linux and Windows, the Companion checks `https://github.com/marcusgrando/tabcurb/releases/latest` at most once every five minutes after use. Update requests disclose the network address and HTTP user agent to GitHub. They include no tabs, browsing history, backups or profile identifiers. Source builds never check for updates. Set `TABCURB_NO_AUTO_UPDATE=1` in the Companion environment to disable checks.
+The extension sends its version to the optional Companion on your computer. Starting with Companion 0.13.4, a newer extension can trigger a download of its matching release from GitHub at most once every five minutes. On macOS, Sparkle reads the signed feed for that release. Linux and Windows download its checksums and binary. Older Companions may still check GitHub Latest or the shared Sparkle feed.
+
+GitHub receives your network address, the HTTP user agent and the requested release version. Update requests include no tabs, browsing history, backups or profile identifiers. Source builds never check for updates. Set `TABCURB_NO_AUTO_UPDATE=1` in the Companion environment to disable checks.
 
 If you choose a folder managed by a cloud client, that provider replicates files under your account settings and its privacy policy. Each Chrome profile opts in independently through its own `deviceId`.
 

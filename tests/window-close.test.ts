@@ -44,6 +44,7 @@ async function worker() {
     windows: { onBoundsChanged: event("bounds"), onRemoved: event("closed"), getAll: async () => [{ id: 5, state: "maximized", focused: true }] },
     runtime: {
       id: extId,
+      getManifest: () => ({ version: "1.2.3" }),
       getURL: (p: string) => `chrome-extension://${extId}/${p.replace(/^\//, "")}`,
       onInstalled: event("installed"),
       onStartup: event("startup"),

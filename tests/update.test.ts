@@ -175,6 +175,8 @@ describe("update semver and resolution", () => {
   test("recommends companion update only when host version is below RECOMMENDED_HOST_VERSION", () => {
     expect(parseSemver(RECOMMENDED_HOST_VERSION)).not.toBeNull();
     expect(isHostUpdateRecommended("0.11.1")).toBe(true);
+    expect(isHostUpdateRecommended("0.13.3")).toBe(true);
+    expect(isHostUpdateRecommended("0.13.4")).toBe(false);
     expect(isHostUpdateRecommended("0.10.2", "0.12.0")).toBe(true);
     expect(isHostUpdateRecommended("0.12.0", "0.12.0")).toBe(false);
     expect(isHostUpdateRecommended("0.12.1", "0.12.0")).toBe(false);

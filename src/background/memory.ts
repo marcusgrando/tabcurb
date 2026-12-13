@@ -1,7 +1,12 @@
 import { MAX_DISCARDS_WITHOUT_RELIEF, computeMemoryBudgetBytes } from "../shared/config.ts";
 import type { MemoryPressure, MemorySnapshot, RawChromeMemoryBreakdown, TabCurbConfig } from "../shared/types.ts";
 
-export const NATIVE_HOST_NAME = "com.tabcurb.host";
+export function sendCompanionRequest(payload: Record<string, unknown>): Promise<unknown> {
+  return chrome.runtime.sendNativeMessage("com.tabcurb.host", {
+    ...payload,
+    extensionVersion: chrome.runtime.getManifest().version,
+  });
+}
 
 const MiB = 1024 * 1024;
 /** Free memory must rise by this much over the episode's baseline to count as relief. One discarded tab usually frees more. */
@@ -214,9 +219,7 @@ export async function pingNativeHost(): Promise<NativePingResponse> {
     };
   }
   try {
-    const response = (await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
-      cmd: "ping",
-    })) as NativePingResponse;
+    const response = (await sendCompanionRequest({ cmd: "ping" })) as NativePingResponse;
     return response && response.ok ? response : { ok: false, error: response?.error ?? "Invalid host response" };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -227,9 +230,7 @@ export async function getMemorySnapshot(config: TabCurbConfig, now = Date.now())
   const nativeAllowed = await hasNativeMessagingPermission();
   if (nativeAllowed && typeof chrome.runtime.sendNativeMessage === "function") {
     try {
-      const response = (await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
-        cmd: "chrome_memory",
-      })) as NativeMemoryResponse;
+      const response = (await sendCompanionRequest({ cmd: "chrome_memory" })) as NativeMemoryResponse;
 
       if (
         response &&

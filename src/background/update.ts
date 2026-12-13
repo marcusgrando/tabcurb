@@ -7,13 +7,8 @@ export const UPDATE_CHECK_PERIOD_MINUTES = 24 * 60;
 export const LATEST_RELEASE_API_URL = "https://api.github.com/repos/marcusgrando/tabcurb/releases/latest";
 const ALLOWED_RELEASE_URL_PREFIX = "https://github.com/marcusgrando/tabcurb/releases/";
 
-/**
- * Minimum Local Companion version that provides all current host features (automatic background
- * self-updates, process memory breakdown, destination checks, device management). Bump only when
- * native-host/ ships a user-visible fix or capability so extension-only Chrome Web Store updates
- * never nag users to reinstall the companion binary.
- */
-export const RECOMMENDED_HOST_VERSION = "0.12.0";
+// The first Companion that follows the running extension. Later releases update automatically.
+export const RECOMMENDED_HOST_VERSION = "0.13.4";
 
 /**
  * Chrome injects `update_url` into manifests installed from the Chrome Web Store or

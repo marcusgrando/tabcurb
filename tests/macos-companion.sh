@@ -17,6 +17,7 @@ cp "$host" "$HOME/.local/bin/tabcurb-host"
 cat > "$cli" <<'DRIVER'
 #!/bin/bash
 printf '%s\n' "$@" >> "$HOME/arguments"
+touch "$HOME/finished"
 exit 4
 DRIVER
 chmod 755 "$cli"
@@ -24,24 +25,45 @@ chmod 755 "$cli"
 message() {
   local request=$1
   printf '%s' "$request" | perl -0777 -ne 'print pack("V", length), $_' |
-    TABCURB_NO_AUTO_UPDATE=1 "$exe" | tail -c +5
+    "$exe" | tail -c +5
 }
 
 for command in ping sync_get_status; do
   message "{\"cmd\":\"$command\"}" | jq -e '.ok and (.capabilities | index("sparkle") != null)' >/dev/null
 done
-TABCURB_NO_AUTO_UPDATE=1 "$exe" --self-update
+version=$("$exe" --version | cut -d ' ' -f2)
+target=42.7.11
+request="{\"cmd\":\"ping\",\"extensionVersion\":\"$target\"}"
+for old in 0.0.1 "$version"; do
+  message "{\"cmd\":\"ping\",\"extensionVersion\":\"$old\"}" | jq -e '.ok' >/dev/null
+  "$exe" --self-update "$old"
+done
+message '{"cmd":"ping","extensionVersion":"v42.7.11"}' | jq -e '.ok == false and (.error | contains("extensionVersion"))' >/dev/null
+message '{"cmd":"unknown","extensionVersion":"42.7.11"}' | jq -e '.ok == false' >/dev/null
+TABCURB_NO_AUTO_UPDATE=1 message "$request" | jq -e '.ok' >/dev/null
+TABCURB_NO_AUTO_UPDATE=1 "$exe" --self-update "$target"
+"$HOME/.local/bin/tabcurb-host" --self-update "$target"
+for invalid in "" "42.7.11/" "42.07.11" "--version"; do
+  if "$exe" --self-update "$invalid"; then exit 1; fi
+done
+if "$exe" --self-update; then exit 1; fi
 test ! -e "$HOME/arguments"
+test ! -e "$dir/update.lock"
 test ! -e "$dir/update-state.json"
-"$HOME/.local/bin/tabcurb-host" --self-update
-test ! -e "$dir/update-state.json"
-"$exe" --self-update
-"$exe" --self-update
-printf '%s\n' "$bundle" --defer-install --user-agent-name TabCurb | diff - "$HOME/arguments"
+message "$request" | jq -e '.ok' >/dev/null
+for ((i=0; i<100; ++i)); do
+  if test -e "$HOME/finished"; then break; fi
+  sleep 0.05
+done
+test -e "$HOME/finished"
+message "$request" | jq -e '.ok' >/dev/null
+"$exe" --self-update "$target"
+printf '%s\n' "$bundle" --feed-url "https://github.com/example/tabcurb/releases/download/v$target/appcast.xml" \
+  --channels "v$target" --check-immediately --defer-install --user-agent-name TabCurb | diff - "$HOME/arguments"
 test -s "$dir/update-state.json"
 mkdir -p "$dir/backups"
 echo keep > "$dir/backups/session.json"
-message '{"cmd":"uninstall_host"}' | jq -e '.ok' >/dev/null
+message '{"cmd":"uninstall_host","extensionVersion":"42.7.11"}' | jq -e '.ok' >/dev/null
 test -f "$dir/backups/session.json"
 test ! -e "$HOME/.local/bin/tabcurb-host"
 echo "macOS update routing passed"

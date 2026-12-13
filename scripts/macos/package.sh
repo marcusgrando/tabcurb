@@ -45,7 +45,7 @@ bundle_info() {
 bundle_info "$helper" com.tabcurb.host.updater sparkle "TabCurb Updater"
 bundle_info "$app" com.tabcurb.host tabcurb-host TabCurb
 plist="$app/Contents/Info.plist"
-plutil -insert SUFeedURL -string "https://github.com/$GITHUB_REPOSITORY/releases/download/sparkle/appcast.xml" "$plist"
+plutil -insert SUFeedURL -string "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/appcast.xml" "$plist"
 plutil -insert SUPublicEDKey -string "$public_key" "$plist"
 for setting in SUEnableAutomaticChecks SUAutomaticallyUpdate SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
   plutil -insert "$setting" -bool YES "$plist"

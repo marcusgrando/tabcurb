@@ -1,6 +1,6 @@
 # Chrome Web Store Publishing Guide
 
-TabCurb publishes as a standalone extension on the Chrome Web Store. GitHub Releases distributes the optional Local Companion. The extension and Companion can update independently.
+TabCurb publishes as a standalone extension on the Chrome Web Store. GitHub Releases distributes the optional Local Companion. The Companion follows the version running in the browser.
 
 When installed from the Chrome Web Store or via enterprise policy, `chrome.management.getSelf().installType` is not `"development"` (and Chrome injects `update_url` for store installs). TabCurb detects this automatically with no extra permission, lets Chrome or the administrator manage extension updates, and makes zero outbound network requests from the extension.
 
@@ -134,19 +134,19 @@ bun run publish:cws -- --dry-run
 
 ## 5. Companion Binary Self-Update and Backward Compatibility
 
-On Linux and Windows the worker checks GitHub Latest at most once every five minutes after use. It verifies the checksum and version before replacing the executable and delays retries of a failed version for 24 hours. Keep Latest at `v0.12.1` during Mac migration. Versioned links in Quick setup keep working while promotion is paused.
+Publish the GitHub assets before submitting the extension. Companion 0.13.4 and later use the running extension’s `extensionVersion` to select the exact tag. Only a newer version triggers a check, at most once every five minutes. On Linux and Windows the worker verifies the checksum and version before replacing the executable. It waits 24 hours before retrying a failed version.
 
-On macOS 12 and later, Quick setup verifies the checksum, Developer ID and notarization of `TabCurb-macos.zip` and its app before switching the browser manifests. Run the setup command once for an existing standalone installation. New standalone Mac binaries keep the messaging protocol and skip automatic updates.
+On macOS 12 and later, Quick setup verifies the checksum, Developer ID and notarization of `TabCurb-macos.zip` and its app before switching the browser manifests. New standalone Mac binaries keep the messaging protocol and skip automatic updates.
 
 The release job builds the universal app and embeds the [Sparkle CLI](https://sparkle-project.org/documentation/sparkle-cli/). It signs nested code before the app, submits the app and both standalone binaries to Apple, staples the ticket, then signs the final ZIP and feed. The job requires `APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_NOTARY_KEY_P8_BASE64`, `APPLE_NOTARY_KEY_ID`, and `SPARKLE_PRIVATE_KEY`. Team keys also require `APPLE_NOTARY_ISSUER_ID`.
 
 Use the base64 seed exported by Sparkle’s `generate_keys` for `SPARKLE_PRIVATE_KEY`. The public key must match `scripts/macos/sparkle.pub`. Preserve the signing key across releases. [Sparkle’s key rotation rules](https://sparkle-project.org/documentation/#rotating-signing-keys) apply to installed apps.
 
-The workflow publishes a versioned ZIP and `appcast.xml` before copying the signed feed to the `sparkle` prerelease. To stop offering an update, restore the previous signed feed from its versioned release. Installed apps only accept newer versions. Ship a higher patch version containing the revert for users who already updated.
+Publish the signed `appcast.xml` and ZIP together on each versioned release. The Sparkle channel must match the tag. Keep GitHub Latest at `v0.12.1` and the shared `sparkle` feed at `0.13.3`. Older Companions check these channels before Chrome finishes a rollout. Users with Companion 0.13.3 or earlier run Quick setup once from extension 0.13.4 or later. To roll back a change, ship the revert in a higher patch release.
 
-Because the companion updates independently of Chrome Web Store rollouts, `native-host/` MUST stay strictly backward- and forward-compatible at all times:
+Profiles on the same OS account share one Companion and can update at different times. Keep `native-host/` compatible in both directions.
 
 - Never remove or rename existing `cmd` names, request fields, response fields, or `capabilities` strings.
 - Mark every new request field optional (`#[serde(default)]`) and keep new response fields purely additive.
 - Keep `--version` (`tabcurb-host <major>.<minor>.<patch>`), `--once`, and the GitHub Release asset naming scheme (`tabcurb-host-<os>-<arch>[.exe]`, `SHA256SUMS.txt`) stable.
-- Bump `RECOMMENDED_HOST_VERSION` in `src/background/update.ts` only when `native-host/` ships a new capability or bugfix worth surfacing in Settings if auto-update is disabled or the binary directory is read-only.
+- Keep `RECOMMENDED_HOST_VERSION` at the first version that supports extension-led updates. Raising it prompts users to run Quick setup again.

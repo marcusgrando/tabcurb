@@ -39,9 +39,11 @@ Chrome does not allow extensions to read exact browser process memory or keep ba
 - **Exact Chrome & Per-Tab RAM:** Reads Chrome's actual OS process memory (`phys_footprint` on macOS, PSS/RSS on Linux, Working Set and per-renderer Private Bytes on Windows) and attributes each renderer process to its open tabs.
 - **Automatic Folder Sync:** Writes conflict-free session snapshots directly to your iCloud Drive, Google Drive, OneDrive, Dropbox, or Syncthing folder in the background without an external server or cloud account.
 
-On macOS 12 or later, Quick setup installs **TabCurb.app** for your account and enables automatic updates. If you already have the standalone Companion, run the command in **Settings → System → Local Companion** once, then test the connection. Your settings, browser permissions and backups stay in place. Sparkle verifies signed updates and installs them after the Companion exits.
+If your Companion is version 0.13.3 or earlier, wait until the extension reaches 0.13.4 or later. Then run the command in **Settings → System → Local Companion** once and test the connection. Your settings and backups stay in place. You can keep using the current Companion until then.
 
-Linux and Windows use GitHub’s Latest release. During the Mac migration, Latest stays at `v0.12.1`. Use the command in Settings to install the version that matches your extension. Set `TABCURB_NO_AUTO_UPDATE=1` in the host environment to disable automatic updates. ChromeOS handles memory pressure without the Companion.
+After setup, the Companion updates in the background when a newer extension first uses it. It downloads that exact version. If you use several profiles or browsers on the same account, the first one to update can upgrade the shared Companion. Other profiles keep working.
+
+On macOS 12 or later, Quick setup installs **TabCurb.app** for your account. Sparkle verifies signed updates and installs them after the Companion exits. Linux and Windows verify the checksum and version before installation. Set `TABCURB_NO_AUTO_UPDATE=1` in the host environment to disable updates. ChromeOS handles memory pressure without the Companion.
 
 ## Uninstall
 

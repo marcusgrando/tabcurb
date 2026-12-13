@@ -21,6 +21,7 @@ cat > "$feed" <<XML
     <title>TabCurb</title>
     <item>
       <title>TabCurb $version</title>
+      <sparkle:channel>v$version</sparkle:channel>
       <sparkle:version>$version</sparkle:version>
       <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
       <enclosure url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/TabCurb-macos.zip"

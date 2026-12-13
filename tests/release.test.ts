@@ -18,52 +18,39 @@ function releaseStep(jobName: string, stepName: string): string {
   return step.run;
 }
 
-test("publishing a version and refreshing the Sparkle feed both preserve Latest", () => {
-  const script = releaseStep("publish-release", "Create GitHub Release");
-  for (const exists of [false, true]) {
-    const result = Bun.spawnSync(["bash", "-eu", "-c", `
-      gh() {
-        printf '%s\\n' "$*"
-        if [ "$2" = view ]; then
-          [ "$3" = sparkle ] || return 1
-          return ${exists ? 0 : 1}
-        fi
-      }
-      ${script}
-    `], { env: { GITHUB_REPOSITORY: "example/tabcurb", GITHUB_REF_NAME: "v1.2.3", GITHUB_SHA: "abcd" } });
-    expect(result.exitCode).toBe(0);
-    const calls = result.stdout.toString().trim().split("\n");
-    expect(calls[0]).toMatch(/^release create v1\.2\.3 .*--latest=false/);
-    if (exists) {
-      expect(calls.at(-1)).toMatch(/^release upload sparkle .*appcast\.xml .*--clobber/);
-    } else {
-      expect(calls.at(-1)).toMatch(/^release create sparkle .*appcast\.xml .*--prerelease .*--latest=false/);
-    }
-  }
-});
-
-test("a feed retry only resumes against the exact release already published", async () => {
+test("publishing and retrying a release leave Latest and the legacy Sparkle feed frozen", async () => {
   const script = releaseStep("publish-release", "Create GitHub Release");
   const cache = join(homedir(), ".cache", "tabcurb");
   await mkdir(cache, { recursive: true });
   const cwd = await mkdtemp(join(cache, "release-"));
   try {
     await Bun.write(join(cwd, "release-assets/SHA256SUMS.txt"), "original\n");
-    for (const checksum of ["original", "changed"]) {
+    await Bun.write(join(cwd, "release-assets/appcast.xml"), "signed feed");
+    for (const checksum of ["missing", "original", "changed"]) {
       const result = Bun.spawnSync(["bash", "-eu", "-c", `
         gh() {
+          echo "$*" >> calls
           case "$2 $3" in
-            "view v1.2.3") echo false ;;
+            "view v1.2.3") [ "$CHECKSUM" != missing ] || return 1; echo false ;;
             "download v1.2.3") echo "$CHECKSUM" ;;
-            "view sparkle") return 0 ;;
-            "upload sparkle") echo refreshed ;;
+            "create v1.2.3") return 0 ;;
             *) return 1 ;;
           esac
         }
+        : > calls
         ${script}
       `], { cwd, env: { GITHUB_REPOSITORY: "example/tabcurb", GITHUB_REF_NAME: "v1.2.3", CHECKSUM: checksum } });
-      expect(result.exitCode === 0).toBe(checksum === "original");
-      expect(result.stdout.toString().includes("refreshed")).toBe(checksum === "original");
+      expect(result.exitCode === 0).toBe(checksum !== "changed");
+      const calls = (await Bun.file(join(cwd, "calls")).text()).trim().split("\n");
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toStartWith("release view v1.2.3 ");
+      if (checksum === "missing") {
+        expect(calls[1]).toStartWith("release create v1.2.3 ");
+        expect(calls[1]).toContain("release-assets/appcast.xml");
+        expect(calls[1]).toContain("--latest=false");
+      } else {
+        expect(calls[1]).toStartWith("release download v1.2.3 ");
+      }
     }
   } finally {
     await rm(cwd, { recursive: true, force: true });

@@ -18,7 +18,7 @@ codesign --verify --deep --strict --verbose=2 "$app"
 plist="$app/Contents/Info.plist"
 test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.tabcurb.host
 test "$(plutil -extract CFBundleVersion raw "$plist")" = "$version"
-test "$(plutil -extract SUFeedURL raw "$plist")" = "https://github.com/example/tabcurb/releases/download/sparkle/appcast.xml"
+test "$(plutil -extract SUFeedURL raw "$plist")" = "https://github.com/example/tabcurb/releases/download/v$version/appcast.xml"
 test "$(plutil -extract SUPublicEDKey raw "$plist" | base64 -D | wc -c)" -eq 32
 for setting in SUEnableAutomaticChecks SUAutomaticallyUpdate SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
   test "$(plutil -extract "$setting" raw "$plist")" = true
@@ -26,6 +26,8 @@ done
 test -x "$app/Contents/Helpers/TabCurb Updater.app/Contents/MacOS/sparkle"
 bash scripts/macos/archive.sh "$sdk" "$app" "$version"
 "$sdk/bin/sign_update" --verify --ed-key-file - "$feed" <<< "$SPARKLE_PRIVATE_KEY"
+test "$(xmllint --xpath 'string(//item/*[local-name()="channel"])' "$feed")" = "v$version"
+test "$(xmllint --xpath 'string(//item/*[local-name()="version"])' "$feed")" = "$version"
 sig=$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])' "$feed")
 test -n "$sig"
 "$sdk/bin/sign_update" --verify --ed-key-file - "$archive" "$sig" <<< "$SPARKLE_PRIVATE_KEY"

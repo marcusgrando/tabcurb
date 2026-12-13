@@ -312,23 +312,16 @@ jobs:
           set -euo pipefail
           if unpublished=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
               --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease'); then
-            # A failed feed upload can be retried only with the original signed artifacts.
+            # Only the original signed artifacts can be reused on a retry.
             if [ "$unpublished" != false ] || ! gh release download "$GITHUB_REF_NAME" \
                 --repo "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -O - | cmp - release-assets/SHA256SUMS.txt; then
               echo "Cannot reuse $GITHUB_REF_NAME. Expected a published release with matching checksums." >&2
               exit 1
             fi
           else
-            # Legacy Mac hosts run a quarantined temporary executable when Latest moves.
+            # Legacy hosts follow Latest or the shared Sparkle feed before Chrome rolls out.
             gh release create "$GITHUB_REF_NAME" release-assets/* --latest=false \
               --repo "$GITHUB_REPOSITORY" --title "TabCurb $GITHUB_REF_NAME" --generate-notes
-          fi
-          if gh release view sparkle --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload sparkle release-assets/appcast.xml --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create sparkle release-assets/appcast.xml --prerelease --latest=false \
-              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "TabCurb macOS update feed" \
-              --notes "Sparkle reads this signed feed to update TabCurb.app."
           fi
 
   publish-chrome-web-store:

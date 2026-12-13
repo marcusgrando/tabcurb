@@ -6,6 +6,7 @@ import {
   systemPressureThresholds,
 } from "../src/background/memory.ts";
 import type { MemorySnapshot } from "../src/shared/types.ts";
+import { sendNativeCommand } from "../src/background/sync/client.ts";
 
 const MiB = 1024 ** 2;
 const GiB = 1024 ** 3;
@@ -18,6 +19,28 @@ afterEach(() => {
 });
 
 describe("native messaging optional permission binding", () => {
+  test("only the running manifest can select the Companion version for ping, memory and sync", async () => {
+    const requests: unknown[] = [];
+    Object.assign(globalThis, { chrome: {
+      permissions: { contains: async () => true },
+      runtime: {
+        getManifest: () => ({ version: "1.2.3" }),
+        sendNativeMessage: async (_name: string, request: unknown) => {
+          requests.push(request);
+          return { ok: true, chromeBytes: GiB, systemTotalBytes: 8 * GiB, systemAvailableBytes: GiB };
+        },
+      },
+    } });
+    expect((await pingNativeHost()).ok).toBe(true);
+    expect((await getMemorySnapshot(DEFAULT_CONFIG, 1000)).source).toBe("native_host");
+    await sendNativeCommand({ cmd: "sync_get_status", deviceId: "test", extensionVersion: "8.0.0" });
+    expect(requests).toEqual([
+      { cmd: "ping", extensionVersion: "1.2.3" },
+      { cmd: "chrome_memory", extensionVersion: "1.2.3" },
+      { cmd: "sync_get_status", deviceId: "test", extensionVersion: "1.2.3" },
+    ]);
+  });
+
   test("pingNativeHost reports needsReload when sendNativeMessage is not yet bound", async () => {
     (globalThis as { chrome?: unknown }).chrome = {
       permissions: {
@@ -95,6 +118,7 @@ describe("system memory pressure without the Local Companion", () => {
       permissions: { contains: async () => true },
       runtime: {
         getPlatformInfo: async () => ({ os: "mac" }),
+        getManifest: () => ({ version: "1.2.3" }),
         sendNativeMessage: async () => ({
           ok: true,
           chromeBytes: 3 * GiB,
@@ -123,6 +147,7 @@ describe("system memory pressure without the Local Companion", () => {
     (globalThis as { chrome?: unknown }).chrome = {
       permissions: { contains: async () => true },
       runtime: {
+        getManifest: () => ({ version: "1.2.3" }),
         sendNativeMessage: async () => ({ ok: true, chromeBytes: 2 * GiB, systemTotalBytes: 8 * GiB, systemAvailableBytes: 2 * GiB }),
       },
     };
@@ -136,6 +161,7 @@ describe("system memory pressure without the Local Companion", () => {
     (globalThis as { chrome?: unknown }).chrome = {
       permissions: { contains: async () => true },
       runtime: {
+        getManifest: () => ({ version: "1.2.3" }),
         sendNativeMessage: async () => ({
           ok: true,
           chromeBytes: 3 * GiB,
@@ -197,6 +223,7 @@ describe("system memory pressure without the Local Companion", () => {
     (globalThis as { chrome?: unknown }).chrome = {
       permissions: { contains: async () => true },
       runtime: {
+        getManifest: () => ({ version: "1.2.3" }),
         sendNativeMessage: async () => ({
           ok: true,
           chromeBytes: 3 * GiB,

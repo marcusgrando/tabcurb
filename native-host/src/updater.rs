@@ -41,15 +41,7 @@ fn configured_update_repo() -> Option<&'static str> {
     parse_update_repo(COMPILED_UPDATE_REPO)
 }
 
-fn latest_release_url(repo: &str) -> String {
-    format!("https://github.com/{repo}/releases/latest")
-}
-
-fn release_tag_prefix(repo: &str) -> String {
-    format!("https://github.com/{repo}/releases/tag/")
-}
-
-fn release_download_url(repo: &str, version: &str, asset: &str) -> String {
+fn release_download_url(repo: &str, version: ExtensionVersion, asset: &str) -> String {
     format!("https://github.com/{repo}/releases/download/v{version}/{asset}")
 }
 
@@ -237,42 +229,50 @@ fn record_update_success(dir: &Path, state: &mut UpdateState, version: &str) {
     let _ = write_update_state(dir, state);
 }
 
-pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim();
-    let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let mut parts = stripped.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    // Reject leading/trailing whitespace or signs inside components (e.g. "+1").
-    if !stripped
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b == b'.')
-    {
-        return None;
-    }
-    Some((major, minor, patch))
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExtensionVersion(u16, u16, u16);
 
-pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
-    match (parse_semver(candidate), parse_semver(current)) {
-        (Some(a), Some(b)) => a > b,
-        _ => false,
+impl std::fmt::Display for ExtensionVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
     }
 }
 
-fn parse_latest_version_from_location(location: &str, repo: &str) -> Option<String> {
-    let loc = location.trim();
-    let prefix = release_tag_prefix(repo);
-    let tag = loc.strip_prefix(&prefix)?;
-    if tag.contains('/') || tag.contains('?') || tag.contains('#') {
-        return None;
+impl std::str::FromStr for ExtensionVersion {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "invalid extensionVersion: expected X.Y.Z";
+        let mut parts = raw.split('.');
+        let mut next = || {
+            parts
+                .next()
+                .and_then(|s| s.parse::<u16>().ok())
+                .ok_or(INVALID)
+        };
+        let version = Self(next()?, next()?, next()?);
+        // Release tags and Sparkle channels use the canonical manifest version verbatim.
+        if version == Self(0, 0, 0) || version.to_string() != raw {
+            return Err(INVALID);
+        }
+        Ok(version)
     }
-    let (maj, min, pat) = parse_semver(tag)?;
-    Some(format!("{maj}.{min}.{pat}"))
+}
+
+impl ExtensionVersion {
+    pub fn is_newer_than_host(self) -> bool {
+        crate::HOST_VERSION
+            .parse::<Self>()
+            .is_ok_and(|host| self > host)
+    }
+}
+
+// serde(default) accepts an absent field from older extensions. An explicit null is invalid.
+pub fn extension_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ExtensionVersion>, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    raw.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 fn parse_sha256_for_asset(sums: &str, asset: &str) -> Option<String> {
@@ -342,15 +342,15 @@ pub fn release_asset_name(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
-fn build_http_agent(max_redirects: u32, global_timeout: Duration, status_as_error: bool) -> ureq::Agent {
+fn build_http_agent(global_timeout: Duration) -> ureq::Agent {
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::PlatformVerifier)
         .build();
     let config = ureq::Agent::config_builder()
         .https_only(true)
         .tls_config(tls)
-        .max_redirects(max_redirects)
-        .http_status_as_error(status_as_error)
+        .max_redirects(5)
+        .http_status_as_error(true)
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_global(Some(global_timeout))
         .user_agent(format!("tabcurb-host/{}", env!("CARGO_PKG_VERSION")))
@@ -358,29 +358,9 @@ fn build_http_agent(max_redirects: u32, global_timeout: Duration, status_as_erro
     ureq::Agent::new_with_config(config)
 }
 
-fn fetch_latest_version(repo: &str) -> Result<Option<String>, String> {
-    let agent = build_http_agent(0, Duration::from_secs(15), false);
-    let url = latest_release_url(repo);
-    let response = agent
-        .head(&url)
-        .call()
-        .map_err(|e| format!("HTTPS HEAD latest release failed: {e}"))?;
-    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-        return Ok(None);
-    }
-    let Some(location) = response
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-    else {
-        return Ok(None);
-    };
-    Ok(parse_latest_version_from_location(location, repo))
-}
-
-fn fetch_checksums(repo: &str, version: &str) -> Result<String, String> {
+fn fetch_checksums(repo: &str, version: ExtensionVersion) -> Result<String, String> {
     let url = release_download_url(repo, version, "SHA256SUMS.txt");
-    let agent = build_http_agent(5, Duration::from_secs(20), true);
+    let agent = build_http_agent(Duration::from_secs(20));
     let response = agent
         .get(&url)
         .call()
@@ -395,12 +375,12 @@ fn fetch_checksums(repo: &str, version: &str) -> Result<String, String> {
 
 fn download_release_asset(
     repo: &str,
-    version: &str,
+    version: ExtensionVersion,
     asset: &str,
     dest: &mut File,
 ) -> Result<(), String> {
     let url = release_download_url(repo, version, asset);
-    let agent = build_http_agent(5, Duration::from_secs(60), true);
+    let agent = build_http_agent(Duration::from_secs(60));
     let response = agent
         .get(&url)
         .call()
@@ -731,9 +711,10 @@ pub fn run_apply_update(args: &[String], current_version: &str) {
     }
 }
 
-fn spawn_detached_updater(exe_path: &Path) -> io::Result<()> {
+fn spawn_detached_updater(exe_path: &Path, target: ExtensionVersion) -> io::Result<()> {
     let mut cmd = Command::new(exe_path);
     cmd.arg("--self-update")
+        .arg(target.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -769,7 +750,7 @@ fn spawn_detached_updater(exe_path: &Path) -> io::Result<()> {
 /// Called after the native messaging response has been flushed and Chrome has closed stdin.
 /// Checks the 5-minute cooldown cheaply on disk and, when due, spawns a detached `--self-update`
 /// worker so Chrome never waits on or kills an in-flight download.
-pub fn maybe_schedule_self_update() {
+pub fn maybe_schedule_self_update(target: ExtensionVersion) {
     if auto_update_disabled() || configured_update_repo().is_none() {
         return;
     }
@@ -788,21 +769,24 @@ pub fn maybe_schedule_self_update() {
     let Ok(exe_path) = env::current_exe() else {
         return;
     };
-    let _ = spawn_detached_updater(&exe_path);
+    let _ = spawn_detached_updater(&exe_path, target);
 }
 
-pub fn run_self_update(current_version: &str) {
-    if let Err(error) = run_self_update_inner(current_version) {
-        eprintln!("Companion update failed: {error}");
-    }
-}
-
-fn update_with_sparkle() -> Result<(), String> {
+fn update_with_sparkle(repo: &str, target: ExtensionVersion) -> Result<(), String> {
     let bundle = sparkle_bundle().ok_or("missing Sparkle updater")?;
     // Let active native messaging calls finish. Sparkle owns the signed feed and the swap.
     let status = Command::new(bundle.join(SPARKLE_CLI))
         .arg(&bundle)
-        .args(["--defer-install", "--user-agent-name", "TabCurb"])
+        .arg("--feed-url")
+        .arg(release_download_url(repo, target, "appcast.xml"))
+        .arg("--channels")
+        .arg(format!("v{target}"))
+        .args([
+            "--check-immediately",
+            "--defer-install",
+            "--user-agent-name",
+            "TabCurb",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .status()
@@ -825,8 +809,13 @@ fn record_check_if_due(dir: &Path, now_secs: u64) -> Result<Option<UpdateState>,
     Ok(Some(state))
 }
 
-fn run_self_update_inner(current_version: &str) -> Result<(), String> {
-    if auto_update_disabled() {
+pub fn run_self_update(args: &[String]) -> Result<(), String> {
+    let [raw] = args else {
+        return Err("--self-update requires the running extension version".to_string());
+    };
+    let target = raw.parse::<ExtensionVersion>()?;
+    // Another profile may have replaced the executable between the request and this worker.
+    if !target.is_newer_than_host() || auto_update_disabled() {
         return Ok(());
     }
     let Some(repo) = configured_update_repo() else {
@@ -851,19 +840,14 @@ fn run_self_update_inner(current_version: &str) -> Result<(), String> {
     };
 
     if cfg!(target_os = "macos") {
-        return update_with_sparkle();
+        return update_with_sparkle(repo, target);
     }
 
     let Some(asset) = release_asset_name(env::consts::OS, env::consts::ARCH) else {
         return Ok(());
     };
-    let Some(latest) = fetch_latest_version(repo)? else {
-        return Ok(());
-    };
-    if !is_newer_semver(&latest, current_version) {
-        return Ok(());
-    }
-    if should_skip_failed_version(&state, &latest, now_secs) {
+    let version = target.to_string();
+    if should_skip_failed_version(&state, &version, now_secs) {
         return Ok(());
     }
 
@@ -885,14 +869,14 @@ fn run_self_update_inner(current_version: &str) -> Result<(), String> {
                 .map_err(|e| format!("executable directory is not writable: {e}"))?
         };
 
-        let sums = fetch_checksums(repo, &latest)?;
+        let sums = fetch_checksums(repo, target)?;
         let expected_sha256 = parse_sha256_for_asset(&sums, asset)
             .ok_or_else(|| format!("checksum for {asset} not found in SHA256SUMS.txt"))?;
 
-        download_release_asset(repo, &latest, asset, &mut staged_file)?;
+        download_release_asset(repo, target, asset, &mut staged_file)?;
         drop(staged_file);
-        verify_staged_binary(&staged_path, &expected_sha256, &latest)?;
-        let completed_inline = install_verified_binary(&staged_path, &exe_path, &latest)?;
+        verify_staged_binary(&staged_path, &expected_sha256, &version)?;
+        let completed_inline = install_verified_binary(&staged_path, &exe_path, &version)?;
         guard.disarm();
         Ok(completed_inline)
     })();
@@ -900,12 +884,12 @@ fn run_self_update_inner(current_version: &str) -> Result<(), String> {
     match apply_result {
         Ok(completed_inline) => {
             if completed_inline {
-                record_update_success(&dir, &mut state, &latest);
+                record_update_success(&dir, &mut state, &version);
             }
             Ok(())
         }
         Err(err) => {
-            record_update_failure(&dir, &mut state, &latest, now_unix_secs());
+            record_update_failure(&dir, &mut state, &version, now_unix_secs());
             Err(err)
         }
     }
@@ -916,18 +900,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semver_parsing_and_comparison_are_strict() {
-        assert_eq!(parse_semver("0.11.1"), Some((0, 11, 1)));
-        assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3)));
-        assert_eq!(parse_semver("v1.2.3-beta.1"), None);
-        assert_eq!(parse_semver("1.2"), None);
-        assert_eq!(parse_semver("+1.2.3"), None);
-
-        assert!(is_newer_semver("0.12.0", "0.11.1"));
-        assert!(is_newer_semver("v0.11.2", "0.11.1"));
-        assert!(!is_newer_semver("0.11.1", "0.11.1"));
-        assert!(!is_newer_semver("0.10.9", "0.11.1"));
-        assert!(!is_newer_semver("0.12.0-rc.1", "0.11.1"));
+    fn release_selection_uses_numeric_version_order() {
+        let version = |raw: &str| raw.parse::<ExtensionVersion>().unwrap();
+        assert!(version("0.12.0") > version("0.11.1"));
+        assert!(version("0.11.10") > version("0.11.9"));
+        assert!(version("1.0.0") > version("0.100.100"));
+        assert!(!version(crate::HOST_VERSION).is_newer_than_host());
+        assert!(!version("0.0.1").is_newer_than_host());
+        assert!(version("42.7.11").is_newer_than_host());
     }
 
     #[test]
@@ -941,49 +921,29 @@ mod tests {
         assert_eq!(parse_update_repo(Some("a/b/c")), None);
         assert_eq!(parse_update_repo(Some("https://github.com/a/b")), None);
         assert_eq!(
-            release_download_url("example-org/tabcurb", "0.12.0", "SHA256SUMS.txt"),
+            release_download_url(
+                "example-org/tabcurb",
+                "0.12.0".parse().unwrap(),
+                "SHA256SUMS.txt"
+            ),
             "https://github.com/example-org/tabcurb/releases/download/v0.12.0/SHA256SUMS.txt"
         );
     }
 
     #[test]
-    fn parses_github_latest_redirect_location_strictly() {
-        assert_eq!(
-            parse_latest_version_from_location(
-                "https://github.com/marcusgrando/tabcurb/releases/tag/v0.12.0",
-                "marcusgrando/tabcurb"
-            ),
-            Some("0.12.0".to_string())
-        );
-        // Must reject redirects targeting a different repository than the configured fork.
-        assert_eq!(
-            parse_latest_version_from_location(
-                "https://github.com/marcusgrando/tabcurb/releases/tag/v0.12.0",
-                "example-org/tabcurb"
-            ),
-            None
-        );
-        assert_eq!(
-            parse_latest_version_from_location(
-                "https://evil.example/marcusgrando/tabcurb/releases/tag/v0.12.0",
-                "marcusgrando/tabcurb"
-            ),
-            None
-        );
-        assert_eq!(
-            parse_latest_version_from_location(
-                "https://github.com/marcusgrando/tabcurb/releases/tag/v0.12.0-beta.1",
-                "marcusgrando/tabcurb"
-            ),
-            None
-        );
-        assert_eq!(
-            parse_latest_version_from_location(
-                "https://github.com/marcusgrando/tabcurb/releases/tag/v0.12.0/extra",
-                "marcusgrando/tabcurb"
-            ),
-            None
-        );
+    fn checksums_and_platform_downloads_use_only_the_requested_tag() {
+        let target = "1.2.3".parse::<ExtensionVersion>().unwrap();
+        for asset in [
+            "SHA256SUMS.txt",
+            "appcast.xml",
+            release_asset_name("linux", "aarch64").unwrap(),
+            release_asset_name("windows", "x86_64").unwrap(),
+        ] {
+            assert_eq!(
+                release_download_url("example/tabcurb", target, asset),
+                format!("https://github.com/example/tabcurb/releases/download/v1.2.3/{asset}")
+            );
+        }
     }
 
     #[test]

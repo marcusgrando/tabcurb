@@ -277,7 +277,6 @@ export interface SyncStatus {
   hostConnected: boolean;
   hostOutdated?: boolean;
   hostUpdateAvailable?: boolean;
-  recommendedHostVersion?: string;
   hostVersion?: string | null;
   supportsDeviceManagement?: boolean;
   supportsUninstall?: boolean;

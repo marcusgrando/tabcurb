@@ -1,7 +1,7 @@
 import { createAsyncQueue } from "../../shared/config.ts";
 import type { DeviceIdentity, SyncFolderCandidate, SyncStatus } from "../../shared/types.ts";
-import { RECOMMENDED_HOST_VERSION, isHostUpdateRecommended } from "../update.ts";
-import { hasNativeMessagingPermission, NATIVE_HOST_NAME } from "../memory.ts";
+import { isHostUpdateRecommended } from "../update.ts";
+import { hasNativeMessagingPermission, sendCompanionRequest } from "../memory.ts";
 
 const DEVICE_IDENTITY_KEY = "tabCurb.deviceIdentity";
 const FOLDER_SYNC_OPTED_IN_KEY = "tabCurb.folderSyncOptedIn";
@@ -156,7 +156,7 @@ export async function sendNativeCommand(payload: Record<string, unknown>): Promi
     return null;
   }
   try {
-    const resp = (await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload)) as NativeHostResponse;
+    const resp = (await sendCompanionRequest(payload)) as NativeHostResponse;
     return resp ?? null;
   } catch {
     return null;
@@ -302,7 +302,6 @@ export async function getSyncStatus(): Promise<SyncStatus> {
     hostConnected: true,
     hostOutdated: !supportsDestination,
     hostUpdateAvailable: isHostUpdateRecommended(resp.version),
-    recommendedHostVersion: RECOMMENDED_HOST_VERSION,
     hostVersion: resp.version ?? null,
     supportsSparkle: resp.capabilities?.includes("sparkle") === true,
     supportsDeviceManagement,
@@ -388,7 +387,6 @@ export async function configureSyncFolder(path: string | null): Promise<SyncStat
     ...buildDisabledSyncStatus(refreshed, lastSyncAt, {
       hostConnected: true,
       hostUpdateAvailable: isHostUpdateRecommended(resp.version),
-      recommendedHostVersion: RECOMMENDED_HOST_VERSION,
       hostVersion: resp.version ?? null,
       supportsSparkle: resp.capabilities?.includes("sparkle") === true,
       supportsDeviceManagement: resp.capabilities?.includes("manage_devices") === true,

@@ -319,8 +319,21 @@ jobs:
               exit 1
             fi
           else
-            # Legacy hosts follow Latest or the shared Sparkle feed before Chrome rolls out.
-            gh release create "$GITHUB_REF_NAME" release-assets/* --latest=false \
+            # Tag builds can finish out of order. Never send installers back to an older version.
+            promote=true
+            if current=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName); then
+              newest=$(printf '%s\n' "$current" "$GITHUB_REF_NAME" | sort -V | tail -n 1)
+              if [ "$newest" = "$current" ]; then promote=false; fi
+            else
+              # Distinguish the first stable release from a failed Latest lookup.
+              count=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+                --limit 1 --json tagName --jq length)
+              if [ "$count" != 0 ]; then
+                echo "Cannot determine the current Latest release." >&2
+                exit 1
+              fi
+            fi
+            gh release create "$GITHUB_REF_NAME" release-assets/* --latest="$promote" \
               --repo "$GITHUB_REPOSITORY" --title "TabCurb $GITHUB_REF_NAME" --generate-notes
           fi
 

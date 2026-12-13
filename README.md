@@ -41,7 +41,9 @@ Chrome does not allow extensions to read exact browser process memory or keep ba
 
 On macOS, **TabCurb.app 0.13.3** updates automatically to 0.13.4, even if Chrome still runs an older extension. You can skip the reinstall prompt in older versions of Settings.
 
-If you use the standalone Mac executable or Companion 0.13.3 or earlier on Windows or Linux, run the command in **Settings → System → Local Companion** once with extension 0.13.4 or later. Then test the connection. Your settings and backups stay in place.
+On Windows and Linux, official Companion versions 0.12.0 through 0.13.3 update automatically from the [latest GitHub release](https://github.com/marcusgrando/tabcurb/releases/latest). This update can arrive before Chrome updates the extension.
+
+If you use the standalone Mac executable or a Windows or Linux Companion older than 0.12.0, run the command in **Settings → System → Local Companion** once with extension 0.13.4 or later. Then test the connection. Your settings and backups stay in place.
 
 After setup, the Companion updates in the background when a newer extension first uses it. It downloads that exact version. If you use several profiles or browsers on the same account, the first one to update can upgrade the shared Companion. Other profiles keep working.
 

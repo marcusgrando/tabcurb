@@ -7,8 +7,9 @@ export const UPDATE_CHECK_PERIOD_MINUTES = 24 * 60;
 export const LATEST_RELEASE_API_URL = "https://api.github.com/repos/marcusgrando/tabcurb/releases/latest";
 const ALLOWED_RELEASE_URL_PREFIX = "https://github.com/marcusgrando/tabcurb/releases/";
 
-// The first Companion that follows the running extension. Later releases update automatically.
-export const RECOMMENDED_HOST_VERSION = "0.13.4";
+// Linux and Windows releases can update from GitHub Latest starting at 0.12.0.
+// On macOS, Settings checks for Sparkle instead.
+export const RECOMMENDED_HOST_VERSION = "0.12.0";
 
 /**
  * Chrome injects `update_url` into manifests installed from the Chrome Web Store or

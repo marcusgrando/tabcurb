@@ -145,7 +145,7 @@ The release job builds the universal app and embeds the [Sparkle CLI](https://sp
 
 Use the base64 seed exported by Sparkle’s `generate_keys` for `SPARKLE_PRIVATE_KEY`. The public key must match `scripts/macos/sparkle.pub`. Preserve the signing key across releases. [Sparkle’s key rotation rules](https://sparkle-project.org/documentation/#rotating-signing-keys) apply to installed apps.
 
-Publish the signed `appcast.xml` and ZIP together on each versioned release. The Sparkle channel must match the tag. Keep GitHub Latest at `v0.12.1`. To roll back a change, ship the revert in a higher patch release.
+Publish the signed `appcast.xml` and ZIP together on each versioned release. The Sparkle channel must match the tag. The release workflow advances [GitHub Latest](https://github.com/marcusgrando/tabcurb/releases/latest) only when the new stable version is higher. To roll back a change, ship the revert in a higher patch release.
 
 Keep the shared [Sparkle feed](https://github.com/marcusgrando/tabcurb/releases/tag/sparkle) pinned to 0.13.4. TabCurb.app 0.13.3 reads only the default channel and ignores the versioned release feed. If the shared asset needs restoring, use the exact signed bytes in [appcast.xml](../scripts/macos/migration/appcast.xml). Editing the XML invalidates its signature. On macOS, run `bash tests/macos-migration.sh` to check the live feed with both clients without installing either update.
 

@@ -390,6 +390,7 @@ try {
     const params = new URLSearchParams(location.search);
     const legacy = params.has("legacy");
     const platform = params.get("os") ?? "MacIntel";
+    const initialVersion = params.has("preUpdater") ? "0.11.1" : "0.13.3";
     let attempts = legacy ? 2 : 0;
     let connected = legacy;
     let grantedNative = legacy;
@@ -422,7 +423,7 @@ try {
           return Promise.resolve({ ok: false, error: "Specified native messaging host not found." });
         }
         connected = true;
-        return Promise.resolve({ ok: true, version: attempts < 3 ? "0.13.3" : "0.13.4", platform });
+        return Promise.resolve({ ok: true, version: attempts < 3 ? initialVersion : "0.13.4", platform });
       }
       if (msg?.type === "uninstall_native_host") {
         (window as unknown as { __uninstallLog?: string[] }).__uninstallLog ??= [];
@@ -434,8 +435,8 @@ try {
           enabled: false,
           syncDir: null,
           hostConnected: connected && grantedNative,
-          hostVersion: connected && grantedNative ? (attempts < 3 ? "0.13.3" : "0.13.4") : null,
-          hostUpdateAvailable: attempts < 3,
+          hostVersion: connected && grantedNative ? (attempts < 3 ? initialVersion : "0.13.4") : null,
+          hostUpdateAvailable: attempts < 3 && initialVersion === "0.11.1",
           supportsSparkle: platform === "MacIntel" && (attempts >= 3 || !params.has("standalone")),
           supportsUninstall: connected && grantedNative,
           hostOutdated: false,
@@ -471,11 +472,12 @@ try {
   assert.ok(await setupMockPage.locator("#setup-native-guide").isHidden(), "Sparkle 0.13.3 migrates without Quick setup");
   assert.match(await setupMockPage.locator("#setup-native-status").innerText(), /Connected \(v0\.13\.3/);
   await setupMockPage.evaluate(() => chrome.storage.local.remove("tabCurb.setupPending"));
-  await setupMockPage.goto(new URL("options.html?legacy=1", worker.url()).href);
-  await setupMockPage.locator("#native-status.ok").filter({ hasText: "v0.13.3" }).waitFor({ state: "attached" });
-  assert.ok(await setupMockPage.locator("#setup-card").isHidden(), "Sparkle users should not be asked to reinstall");
   for (const os of ["Windows", "Linux", "MacIntel"]) {
-    await setupMockPage.goto(new URL(`options.html?legacy=1&standalone=1&os=${os}`, worker.url()).href);
+    await setupMockPage.goto(new URL(`options.html?legacy=1&os=${os}`, worker.url()).href);
+    await setupMockPage.locator("#native-status.ok").filter({ hasText: "v0.13.3" }).waitFor({ state: "attached" });
+    assert.ok(await setupMockPage.locator("#setup-card").isHidden(), `${os} auto-updaters should not require setup`);
+    const manual = os === "MacIntel" ? "standalone" : "preUpdater";
+    await setupMockPage.goto(new URL(`options.html?legacy=1&${manual}=1&os=${os}`, worker.url()).href);
     await setupMockPage.locator("#setup-native-guide").waitFor({ state: "visible", timeout: 3000 });
     assert.match(await setupMockPage.locator("#setup-native-status").innerText(), /Connected.*once.*after the extension/i);
     const version = await setupMockPage.evaluate(() => chrome.runtime.getManifest().version);

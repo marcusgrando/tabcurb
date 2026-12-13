@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>TabCurb</title>
+    <item>
+      <title>TabCurb 0.13.4</title>
+      <sparkle:version>0.13.4</sparkle:version>
+      <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/marcusgrando/tabcurb/releases/download/v0.13.4/TabCurb-macos.zip" length="1705962" type="application/octet-stream" sparkle:edSignature="pLXBDi1eq5GXmKcARgche0Dl49A4dRw65ZtaBggiP0WEqCHDS6ID0cPyCIHn+YSv/D18gBaNUbDOazbK+bctBg=="></enclosure>
+    </item>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: yDZNlZHLsYPK/1euzsdggwfAwD4RAF1U0pXCt7LemWvLvgR7cmeBLGOi1UaKfI4pekI0pbD4mq+1FmxfSq8lDg==
+length: 896
+-->

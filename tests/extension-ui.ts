@@ -436,7 +436,7 @@ try {
           hostConnected: connected && grantedNative,
           hostVersion: connected && grantedNative ? (attempts < 3 ? "0.13.3" : "0.13.4") : null,
           hostUpdateAvailable: attempts < 3,
-          supportsSparkle: platform === "MacIntel",
+          supportsSparkle: platform === "MacIntel" && (attempts >= 3 || !params.has("standalone")),
           supportsUninstall: connected && grantedNative,
           hostOutdated: false,
           writable: false,
@@ -467,11 +467,15 @@ try {
   assert.ok(await setupMockPage.locator("#setup-native-guide").isVisible());
   assert.equal(await setupMockPage.locator("#btn-setup-native").innerText(), "Retry");
   await setupMockPage.locator("#btn-setup-native").click();
-  await setupMockPage.locator("#setup-native-status").filter({ hasText: /after the extension/i }).waitFor({ timeout: 3000 });
-  assert.ok(await setupMockPage.locator("#setup-native-guide").isVisible(), "The first Sparkle host still needs migration");
+  await setupMockPage.locator("#setup-native-status").filter({ hasText: /Connected/ }).waitFor({ timeout: 3000 });
+  assert.ok(await setupMockPage.locator("#setup-native-guide").isHidden(), "Sparkle 0.13.3 migrates without Quick setup");
+  assert.match(await setupMockPage.locator("#setup-native-status").innerText(), /Connected \(v0\.13\.3/);
   await setupMockPage.evaluate(() => chrome.storage.local.remove("tabCurb.setupPending"));
+  await setupMockPage.goto(new URL("options.html?legacy=1", worker.url()).href);
+  await setupMockPage.locator("#native-status.ok").filter({ hasText: "v0.13.3" }).waitFor({ state: "attached" });
+  assert.ok(await setupMockPage.locator("#setup-card").isHidden(), "Sparkle users should not be asked to reinstall");
   for (const os of ["Windows", "Linux", "MacIntel"]) {
-    await setupMockPage.goto(new URL(`options.html?legacy=1&os=${os}`, worker.url()).href);
+    await setupMockPage.goto(new URL(`options.html?legacy=1&standalone=1&os=${os}`, worker.url()).href);
     await setupMockPage.locator("#setup-native-guide").waitFor({ state: "visible", timeout: 3000 });
     assert.match(await setupMockPage.locator("#setup-native-status").innerText(), /Connected.*once.*after the extension/i);
     const version = await setupMockPage.evaluate(() => chrome.runtime.getManifest().version);
@@ -481,7 +485,7 @@ try {
   await setupMockPage.reload();
   await setupMockPage.locator("#native-status").filter({ hasText: /after the extension/i }).waitFor({ state: "attached", timeout: 3000 });
   assert.ok(await setupMockPage.locator("#setup-card").isHidden(), "Dismissed migration should stay hidden");
-  await setupMockPage.goto(new URL("options.html?legacy=1&setup=1", worker.url()).href);
+  await setupMockPage.goto(new URL("options.html?legacy=1&standalone=1&setup=1", worker.url()).href);
   await setupMockPage.locator("#btn-setup-native").click();
   await setupMockPage.locator("#setup-native-status.ok").waitFor({ state: "visible" });
   assert.ok(await setupMockPage.locator("#setup-native-guide").isHidden(), "Install guide must hide once companion connects");

@@ -39,7 +39,9 @@ Chrome does not allow extensions to read exact browser process memory or keep ba
 - **Exact Chrome & Per-Tab RAM:** Reads Chrome's actual OS process memory (`phys_footprint` on macOS, PSS/RSS on Linux, Working Set and per-renderer Private Bytes on Windows) and attributes each renderer process to its open tabs.
 - **Automatic Folder Sync:** Writes conflict-free session snapshots directly to your iCloud Drive, Google Drive, OneDrive, Dropbox, or Syncthing folder in the background without an external server or cloud account.
 
-If your Companion is version 0.13.3 or earlier, wait until the extension reaches 0.13.4 or later. Then run the command in **Settings → System → Local Companion** once and test the connection. Your settings and backups stay in place. You can keep using the current Companion until then.
+On macOS, **TabCurb.app 0.13.3** updates automatically to 0.13.4, even if Chrome still runs an older extension. You can skip the reinstall prompt in older versions of Settings.
+
+If you use the standalone Mac executable or Companion 0.13.3 or earlier on Windows or Linux, run the command in **Settings → System → Local Companion** once with extension 0.13.4 or later. Then test the connection. Your settings and backups stay in place.
 
 After setup, the Companion updates in the background when a newer extension first uses it. It downloads that exact version. If you use several profiles or browsers on the same account, the first one to update can upgrade the shared Companion. Other profiles keep working.
 

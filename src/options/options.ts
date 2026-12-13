@@ -630,7 +630,9 @@ function needsCompanionMigration(): boolean {
   if (!hasNativePerm || !lastSyncStatus?.hostConnected || lastSyncStatus.hostOutdated) return false;
   const os = detectHostOs();
   if (os === "chromeos") return false;
-  return lastSyncStatus.hostUpdateAvailable === true || (os === "mac" && !lastSyncStatus.supportsSparkle);
+  // The shared feed upgrades the first Sparkle app (0.13.3) to the extension-aware updater.
+  if (os === "mac") return !lastSyncStatus.supportsSparkle;
+  return lastSyncStatus.hostUpdateAvailable === true;
 }
 
 const migrationHint = "Run the command above once so the Companion updates after the extension.";

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::tls::{RootCerts, TlsConfig};
 
 pub const UPDATE_INTERVAL_SECS: u64 = 5 * 60;
+pub const FAILED_VERSION_BACKOFF_SECS: u64 = 24 * 60 * 60;
 /// Set at compile time by release workflows (`TABCURB_UPDATE_REPO=${{ github.repository }}`).
 /// Local `--from-source` / `cargo build` binaries leave this unset so custom builds are never
 /// overwritten automatically by upstream releases.
@@ -58,6 +59,18 @@ struct UpdateState {
     last_check_at: u64,
     #[serde(default, rename = "lastUpdatedTo")]
     last_updated_to: Option<String>,
+    #[serde(
+        default,
+        rename = "lastFailedVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_failed_version: Option<String>,
+    #[serde(
+        default,
+        rename = "lastFailedAt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_failed_at: Option<u64>,
 }
 
 struct TempFileGuard {
@@ -176,6 +189,34 @@ fn should_check_now(state: &UpdateState, now_secs: u64, interval_secs: u64) -> b
         return true;
     }
     now_secs - state.last_check_at >= interval_secs
+}
+
+/// Suppresses repeated download/verification attempts (such as Gatekeeper failures) for the same
+/// target version for 24 hours, while still picking up a newer release immediately.
+fn should_skip_failed_version(state: &UpdateState, target_version: &str, now_secs: u64) -> bool {
+    if state.last_failed_version.as_deref() != Some(target_version) {
+        return false;
+    }
+    let Some(failed_at) = state.last_failed_at else {
+        return false;
+    };
+    if now_secs < failed_at {
+        return false;
+    }
+    now_secs - failed_at < FAILED_VERSION_BACKOFF_SECS
+}
+
+fn record_update_failure(dir: &Path, state: &mut UpdateState, version: &str, now_secs: u64) {
+    state.last_failed_version = Some(version.to_string());
+    state.last_failed_at = Some(now_secs);
+    let _ = write_update_state(dir, state);
+}
+
+fn record_update_success(dir: &Path, state: &mut UpdateState, version: &str) {
+    state.last_updated_to = Some(version.to_string());
+    state.last_failed_version = None;
+    state.last_failed_at = None;
+    let _ = write_update_state(dir, state);
 }
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -656,8 +697,7 @@ mod win_replace {
         install_guard.disarm();
 
         let mut state = read_update_state(&dir);
-        state.last_updated_to = Some(expected_version.to_string());
-        let _ = write_update_state(&dir, &state);
+        record_update_success(&dir, &mut state, expected_version);
         Ok(())
     }
 }
@@ -769,7 +809,8 @@ fn run_self_update_inner(current_version: &str) -> Result<(), String> {
     #[cfg(windows)]
     cleanup_stale_updater_artifacts(exe_dir, &exe_path);
 
-    let Some(mut state) = record_check_if_due(&dir, now_unix_secs())? else {
+    let now_secs = now_unix_secs();
+    let Some(mut state) = record_check_if_due(&dir, now_secs)? else {
         return Ok(());
     };
 
@@ -782,39 +823,52 @@ fn run_self_update_inner(current_version: &str) -> Result<(), String> {
     if !is_newer_semver(&latest, current_version) {
         return Ok(());
     }
-
-    let staged_path = staged_temp_path(exe_dir);
-    let mut guard = TempFileGuard::new(staged_path.clone());
-
-    // Open the staged file before downloading so read-only / system-managed installs fail early,
-    // and stream directly into this handle without re-opening by path (no TOCTOU).
-    let mut staged_file = {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&staged_path)
-            .map_err(|e| format!("executable directory is not writable: {e}"))?
-    };
-
-    let sums = fetch_checksums(repo, &latest)?;
-    let expected_sha256 = parse_sha256_for_asset(&sums, asset)
-        .ok_or_else(|| format!("checksum for {asset} not found in SHA256SUMS.txt"))?;
-
-    download_release_asset(repo, &latest, asset, &mut staged_file)?;
-    drop(staged_file);
-    verify_staged_binary(&staged_path, &expected_sha256, &latest)?;
-    let completed_inline = install_verified_binary(&staged_path, &exe_path, &latest)?;
-    guard.disarm();
-
-    if completed_inline {
-        state.last_updated_to = Some(latest);
-        let _ = write_update_state(&dir, &state);
+    if should_skip_failed_version(&state, &latest, now_secs) {
+        return Ok(());
     }
-    Ok(())
+
+    let apply_result = (|| -> Result<bool, String> {
+        let staged_path = staged_temp_path(exe_dir);
+        let mut guard = TempFileGuard::new(staged_path.clone());
+
+        // Open the staged file before downloading so read-only / system-managed installs fail early,
+        // and stream directly into this handle without re-opening by path (no TOCTOU).
+        let mut staged_file = {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&staged_path)
+                .map_err(|e| format!("executable directory is not writable: {e}"))?
+        };
+
+        let sums = fetch_checksums(repo, &latest)?;
+        let expected_sha256 = parse_sha256_for_asset(&sums, asset)
+            .ok_or_else(|| format!("checksum for {asset} not found in SHA256SUMS.txt"))?;
+
+        download_release_asset(repo, &latest, asset, &mut staged_file)?;
+        drop(staged_file);
+        verify_staged_binary(&staged_path, &expected_sha256, &latest)?;
+        let completed_inline = install_verified_binary(&staged_path, &exe_path, &latest)?;
+        guard.disarm();
+        Ok(completed_inline)
+    })();
+
+    match apply_result {
+        Ok(completed_inline) => {
+            if completed_inline {
+                record_update_success(&dir, &mut state, &latest);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            record_update_failure(&dir, &mut state, &latest, now_unix_secs());
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -923,10 +977,58 @@ mod tests {
         let recent = UpdateState {
             last_check_at: 1_000,
             last_updated_to: None,
+            ..UpdateState::default()
         };
         assert!(!should_check_now(&recent, 1_299, UPDATE_INTERVAL_SECS));
         assert!(should_check_now(&recent, 1_300, UPDATE_INTERVAL_SECS));
         assert!(should_check_now(&recent, 900, UPDATE_INTERVAL_SECS));
+    }
+
+    #[test]
+    fn enforces_24h_backoff_for_failed_version_and_allows_newer_version() {
+        let dir = env::temp_dir().join(format!("tabcurb-backoff-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Older state files without failure fields must deserialize cleanly.
+        fs::write(
+            update_state_path(&dir),
+            br#"{"lastCheckAt":10000,"lastUpdatedTo":null}"#,
+        )
+        .unwrap();
+        let mut state = read_update_state(&dir);
+        assert!(!should_skip_failed_version(&state, "0.13.0", 10_300));
+
+        // Recording a failure suppresses retries for the same version for 24 hours.
+        record_update_failure(&dir, &mut state, "0.13.0", 10_000);
+        let persisted = read_update_state(&dir);
+        assert_eq!(persisted.last_failed_version.as_deref(), Some("0.13.0"));
+        assert_eq!(persisted.last_failed_at, Some(10_000));
+        assert!(should_skip_failed_version(&persisted, "0.13.0", 10_300));
+        assert!(should_skip_failed_version(
+            &persisted,
+            "0.13.0",
+            10_000 + FAILED_VERSION_BACKOFF_SECS - 1
+        ));
+        assert!(!should_skip_failed_version(
+            &persisted,
+            "0.13.0",
+            10_000 + FAILED_VERSION_BACKOFF_SECS
+        ));
+        // A newer release must not be blocked by an earlier version's failure backoff.
+        assert!(!should_skip_failed_version(&persisted, "0.13.1", 10_300));
+        // Backward clock jumps must not wedge updates indefinitely.
+        assert!(!should_skip_failed_version(&persisted, "0.13.0", 9_000));
+
+        // A successful update clears any recorded failure metadata.
+        let mut next = persisted;
+        record_update_success(&dir, &mut next, "0.13.1");
+        let cleared = read_update_state(&dir);
+        assert_eq!(cleared.last_updated_to.as_deref(), Some("0.13.1"));
+        assert_eq!(cleared.last_failed_version, None);
+        assert_eq!(cleared.last_failed_at, None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

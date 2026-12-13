@@ -1293,13 +1293,42 @@ test("incognito tabs are measured in aggregate only and never listed, persisted,
       remove: async (id: number) => { removedIds.push(id); },
     });
 
+    const assertNoIncognitoStorageLeak = () => {
+      const localJson = JSON.stringify(localData);
+      const sessionJson = JSON.stringify(sessionData);
+      for (const secret of ["private-bank", "private-mail", "Private Secret", "Private Sleeping"]) {
+        expect(localJson).not.toContain(secret);
+        expect(sessionJson).not.toContain(secret);
+      }
+      const activity = localData["tabCurb.activity"] as
+        | { byTabId?: Record<string, unknown>; activeByWindow?: Record<string, unknown> }
+        | undefined;
+      expect(activity?.byTabId?.["901"]).toBeUndefined();
+      expect(activity?.byTabId?.["902"]).toBeUndefined();
+      expect(activity?.activeByWindow?.["99"]).toBeUndefined();
+      const kept = (localData["tabCurb.keptTabIds"] as number[] | undefined) ?? [];
+      expect(kept).not.toContain(901);
+      expect(kept).not.toContain(902);
+      const snapshots = (localData["tabCurb.sessionSnapshots"] as Array<{ tabs?: Array<{ windowId?: number }>; windows?: Array<{ id?: number }> }> | undefined) ?? [];
+      for (const snap of snapshots) {
+        expect((snap.windows ?? []).map((w) => w.id)).not.toContain(99);
+        expect((snap.tabs ?? []).map((t) => t.windowId)).not.toContain(99);
+      }
+      const cachedWindows = sessionData["tabCurb.windowTabsCache"] as Record<string, { tabs?: Array<{ id?: number }> }> | undefined;
+      expect(cachedWindows?.["99"]).toBeUndefined();
+      for (const win of Object.values(cachedWindows ?? {})) {
+        expect((win.tabs ?? []).map((t) => t.id)).not.toContain(901);
+        expect((win.tabs ?? []).map((t) => t.id)).not.toContain(902);
+      }
+      const activeTabs = sessionData["tabCurb.windowActiveTabs"] as Record<string, number> | undefined;
+      expect(activeTabs?.["99"]).toBeUndefined();
+      expect(Object.values(activeTabs ?? {})).not.toContain(901);
+      expect(Object.values(activeTabs ?? {})).not.toContain(902);
+    };
+
     // Activating an incognito tab must not write its windowId/tabId to session or local storage.
     await listeners.activated!({ tabId: 901, windowId: 99 });
-    expect(JSON.stringify(localData)).not.toContain("private-bank");
-    expect(JSON.stringify(localData)).not.toContain("901");
-    expect(JSON.stringify(sessionData)).not.toContain("private-bank");
-    expect(JSON.stringify(sessionData)).not.toContain("901");
-    expect(JSON.stringify(sessionData)).not.toContain('"99"');
+    assertNoIncognitoStorageLeak();
 
     // Status exposes aggregate incognito RAM and counts only — never incognito URLs, titles, or tab entries.
     const status = (await message({ type: "get_status" })) as {
@@ -1353,10 +1382,7 @@ test("incognito tabs are measured in aggregate only and never listed, persisted,
     expect(formAccess).toBe(false);
 
     // Zero incognito leakage anywhere in persisted storage.
-    expect(JSON.stringify(localData)).not.toContain("private-bank");
-    expect(JSON.stringify(localData)).not.toContain("901");
-    expect(JSON.stringify(sessionData)).not.toContain("private-bank");
-    expect(JSON.stringify(sessionData)).not.toContain("901");
+    assertNoIncognitoStorageLeak();
   } finally {
     restore();
   }

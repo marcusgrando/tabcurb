@@ -134,7 +134,9 @@ bun run publish:cws -- --dry-run
 
 ## 5. Companion Binary Self-Update and Backward Compatibility
 
-After answering Chrome and closing stdio, `tabcurb-host` checks its 5-minute cooldown (`update-state.json`) and spawns a detached `--self-update` worker when due. The worker verifies `SHA256SUMS.txt` and `<staged> --version` before replacing the executable atomically.
+After answering Chrome and closing stdio, `tabcurb-host` checks its 5-minute cooldown (`update-state.json`) and spawns a detached `--self-update` worker when due. The worker verifies `SHA256SUMS.txt` and `<staged> --version` before replacing the executable atomically, and backs off for 24 hours if a specific target version fails to install while still picking up newer releases immediately.
+
+Because Chrome's native messaging host inherits macOS `com.apple.quarantine` on files it writes, `.github/workflows/release.yml` signs and notarizes macOS companion binaries (`codesign --options runtime --timestamp` + `xcrun notarytool submit --wait`) when `APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_NOTARY_KEY_P8_BASE64`, and `APPLE_NOTARY_KEY_ID` (plus `APPLE_NOTARY_ISSUER_ID` for Team API Keys) are configured in repository secrets.
 
 Because the companion updates independently of Chrome Web Store rollouts, `native-host/` MUST stay strictly backward- and forward-compatible at all times:
 

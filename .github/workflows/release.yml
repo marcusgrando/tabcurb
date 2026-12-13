@@ -98,6 +98,130 @@ jobs:
           cargo build --release --target x86_64-apple-darwin --manifest-path native-host/Cargo.toml
           cp native-host/target/aarch64-apple-darwin/release/tabcurb-host tabcurb-host-darwin-arm64
           cp native-host/target/x86_64-apple-darwin/release/tabcurb-host tabcurb-host-darwin-x86_64
+      - name: Sign and notarize macOS companion binaries
+        shell: bash
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          set_count=0
+          for var in APPLE_CERT_P12_BASE64 APPLE_CERT_PASSWORD APPLE_NOTARY_KEY_P8_BASE64 APPLE_NOTARY_KEY_ID; do
+            if [ -n "${!var:-}" ]; then
+              set_count=$((set_count + 1))
+            fi
+          done
+          if [ "$set_count" -eq 0 ] && [ -z "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
+            echo "::notice::Apple signing/notarization secrets are not configured; skipping macOS signing and notarization."
+            exit 0
+          fi
+          if [ "$set_count" -ne 4 ]; then
+            echo "Error: partial Apple signing/notarization secrets detected; set APPLE_CERT_P12_BASE64, APPLE_CERT_PASSWORD, APPLE_NOTARY_KEY_P8_BASE64, and APPLE_NOTARY_KEY_ID together." >&2
+            exit 1
+          fi
+
+          TEMP_DIR="$(mktemp -d)"
+          KEYCHAIN="$TEMP_DIR/tabcurb-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$TEMP_DIR/cert.p12"
+          NOTARY_KEY="$TEMP_DIR/AuthKey.p8"
+          NOTARY_STAGE="$TEMP_DIR/notarize"
+          NOTARY_ZIP="$TEMP_DIR/tabcurb-host-macos.zip"
+          NOTARY_JSON="$TEMP_DIR/notary.json"
+          ORIG_KEYCHAINS=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line#\"}"
+            line="${line%\"}"
+            [ -n "$line" ] && ORIG_KEYCHAINS+=("$line")
+          done < <(security list-keychains -d user)
+
+          cleanup() {
+            if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+            fi
+            security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
+            rm -rf "$TEMP_DIR"
+          }
+          trap cleanup EXIT
+
+          (
+            umask 077
+            printf '%s' "$APPLE_CERT_P12_BASE64" | tr -d '\r\n ' | base64 --decode > "$CERT_PATH"
+            printf '%s' "$APPLE_NOTARY_KEY_P8_BASE64" | tr -d '\r\n ' | base64 --decode > "$NOTARY_KEY"
+          )
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" "${ORIG_KEYCHAINS[@]}"
+
+          security import "$CERT_PATH" \
+            -k "$KEYCHAIN" \
+            -P "$APPLE_CERT_PASSWORD" \
+            -f pkcs12 \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security >/dev/null
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASS" "$KEYCHAIN" >/dev/null
+
+          IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/"Developer ID Application:/ { print $2 }')"
+          ID_COUNT="$(printf '%s\n' "$IDENTITIES" | sed '/^$/d' | wc -l | tr -d ' ')"
+          if [ "$ID_COUNT" -ne 1 ]; then
+            echo "Error: expected exactly 1 valid Developer ID Application identity in .p12, found ${ID_COUNT}." >&2
+            security find-identity -v -p codesigning "$KEYCHAIN" >&2
+            exit 1
+          fi
+          SIGN_ID="$(printf '%s\n' "$IDENTITIES" | sed '/^$/d' | head -n 1)"
+
+          for bin in tabcurb-host-darwin-arm64 tabcurb-host-darwin-x86_64; do
+            codesign --force --options runtime --timestamp \
+              --identifier com.tabcurb.host \
+              --keychain "$KEYCHAIN" \
+              --sign "$SIGN_ID" \
+              "$bin"
+            codesign --verify --strict --verbose=2 "$bin"
+            VERIFY_OUT="$(codesign -dv --verbose=2 "$bin" 2>&1)"
+            echo "$VERIFY_OUT"
+            grep -q 'Authority=Developer ID Application:' <<<"$VERIFY_OUT"
+            grep -q 'flags=0x10000(runtime)' <<<"$VERIFY_OUT"
+            grep -q 'Timestamp=' <<<"$VERIFY_OUT"
+          done
+
+          mkdir -p "$NOTARY_STAGE"
+          cp tabcurb-host-darwin-arm64 tabcurb-host-darwin-x86_64 "$NOTARY_STAGE/"
+          ditto -c -k --norsrc "$NOTARY_STAGE" "$NOTARY_ZIP"
+
+          ISSUER_ARGS=()
+          if [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
+            ISSUER_ARGS=(--issuer "$APPLE_NOTARY_ISSUER_ID")
+          fi
+
+          NOTARY_RC=0
+          xcrun notarytool submit "$NOTARY_ZIP" \
+            --key "$NOTARY_KEY" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            "${ISSUER_ARGS[@]}" \
+            --wait --timeout 20m \
+            --output-format json > "$NOTARY_JSON" || NOTARY_RC=$?
+
+          cat "$NOTARY_JSON"
+          SUBMISSION_ID="$(jq -r '.id // empty' "$NOTARY_JSON" 2>/dev/null || true)"
+          NOTARY_STATUS="$(jq -r '.status // empty' "$NOTARY_JSON" 2>/dev/null || true)"
+          if [ "$NOTARY_RC" -ne 0 ] || [ "$NOTARY_STATUS" != "Accepted" ]; then
+            echo "Error: Apple notarization did not accept the binaries (rc=${NOTARY_RC}, status=${NOTARY_STATUS:-unknown})." >&2
+            if [ -n "$SUBMISSION_ID" ]; then
+              xcrun notarytool log "$SUBMISSION_ID" \
+                --key "$NOTARY_KEY" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                "${ISSUER_ARGS[@]}" >&2 || true
+            fi
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: host-macos

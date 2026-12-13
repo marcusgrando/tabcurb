@@ -71,8 +71,8 @@ try {
   await worker.evaluate(() => chrome.storage.local.set({
     "tabCurb.sessionSnapshots": Array.from({ length: 23 }, (_, i) => ({
       id: `ui-snap-${i + 1}`,
-      complete: true,
-      capturedAt: Date.now() - (i + 1) * 60_000,
+      complete: i !== 0,
+      capturedAt: 1_700_000_000_000 - i * 60_000,
       tabCount: 2,
       windowCount: 2,
       trigger: i === 0 ? "manual" : "auto",
@@ -89,6 +89,8 @@ try {
   await options.reload();
   await options.locator("#snapshots-card").waitFor({ state: "visible" });
   assert.equal(await options.locator("#snapshot-list .snapshot-item").count(), 20);
+  assert.match(await options.locator(".snapshot-item").first().innerText(), /partial/i);
+  assert.doesNotMatch(await options.locator(".snapshot-item").nth(1).innerText(), /partial/i);
   const scrollMetrics = await options.locator("#snapshot-list .snapshot-scroll").evaluate(el => ({
     clientHeight: el.clientHeight,
     scrollHeight: el.scrollHeight,
@@ -265,9 +267,9 @@ try {
             storageServiceBytes: 18 * MiB,
             audioServiceBytes: 36 * MiB,
             videoCaptureServiceBytes: 72 * MiB,
-            otherBytes: 130 * MiB,
-            otherRenderersCount: 2,
-            otherRendererProcessBytes: [90 * MiB, 40 * MiB],
+            otherBytes: 208 * MiB,
+            otherRenderersCount: 80,
+            otherRendererProcessBytes: [90 * MiB, 40 * MiB, ...Array(62).fill(MiB)],
           },
           online: true,
           loadedCount: 4,
@@ -334,7 +336,7 @@ try {
   assert.match(breakdownText, /Extensions:\s+286 MB, 140 MB, 58 MB, \+1/);
   assert.match(breakdownText, /Ext\. helpers:\s+1Password-BrowserSupport 58 MB · chrome-native-host 2 MB/);
   assert.match(breakdownText, /Services:\s+Video 72 MB · Network 65 MB · Audio 36 MB · Storage 18 MB/);
-  assert.match(breakdownText, /Other renderers:\s+90 MB, 40 MB/);
+  assert.match(breakdownText, /Other renderers:\s+90 MB, 40 MB, 1 MB, \+77/);
   assert.doesNotMatch(breakdownText, /Allow in Incognito/);
   await memPopup.setViewportSize({ width: 360, height: 600 });
   assert.ok(await memPopup.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

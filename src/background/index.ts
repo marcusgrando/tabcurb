@@ -43,6 +43,7 @@ import {
   hasLiveUploadProtectionForTab,
   hasUploadProtectionPermission,
   migrateTabUploads,
+  registerUploadTab,
   reconcileUploadObserver,
 } from "./upload-observer.ts";
 import {
@@ -83,6 +84,7 @@ import {
   loadSnapshots,
   restoreSessionSnapshot,
   runSerializedWithSnapshots,
+  syncLocalSnapshots,
 } from "./session.ts";
 import {
   detectSyncFolders,
@@ -97,7 +99,6 @@ import {
   removeSyncedDevice,
   setDeviceName,
   setLocalConfigVersion,
-  syncPendingLocalSnapshots,
   setLastSyncAt,
   uninstallNativeHost,
 } from "./sync.ts";
@@ -344,7 +345,7 @@ async function runPeriodicSync(
     }
     await chrome.storage.session.set({ [LAST_SYNC_ATTEMPT_KEY]: now });
     const configRes = await syncConfig();
-    const snapRes = await syncPendingLocalSnapshots(loadSnapshots, now);
+    const snapRes = await syncLocalSnapshots(now);
     const ok = configRes.ok && snapRes.ok;
     if (ok) await setLastSyncAt(now);
     return {
@@ -974,6 +975,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
 });
 
 chrome.tabs.onCreated.addListener(async (tab) => {
+  registerUploadTab(tab);
   if (typeof tab.id !== "number" || tab.incognito || isRestoreInFlight()) return;
   const tabId = tab.id;
   const url = tab.url ?? tab.pendingUrl;

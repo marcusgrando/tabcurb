@@ -109,17 +109,42 @@ open_browser_extensions() {
   return 0
 }
 
+remove_extension_files() {
+  local dir="$1"
+  if [ -L "$dir" ]; then
+    echo "Refusing to change a symlinked extension directory: $dir" >&2
+    return 1
+  fi
+  rm -f "$dir"/{manifest.json,background.js,form-observer.js,ui.css,ui.svg}
+  rm -f "$dir"/{options,popup}.{html,js,css}
+  if [ ! -L "$dir/icons" ]; then
+    rm -f "$dir/icons"/icon{16,48,128}.png
+  fi
+  rmdir "$dir/icons" "$dir" 2>/dev/null || true
+}
+
 if [ "$UNINSTALL" -eq 1 ]; then
   for DIR in "${HOST_DIRS[@]}"; do
     rm -f "$DIR/com.tabcurb.host.json" "$DIR/com.tabcurb.host.json.lock"
   done
-  rm -f "$HOME/.local/bin/tabcurb-host"
-  if [ "$PLATFORM" = "darwin" ]; then
-    rm -rf "$HOME/Library/Application Support/TabCurb"
-  else
-    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/tabcurb"
-    rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/tabcurb"
+  APP_DIR="$HOME/Library/Application Support/TabCurb"
+  if [ "$PLATFORM" = "linux" ]; then
+    APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tabcurb"
   fi
+  CONFIG_DIR="$APP_DIR"
+  if [ "$PLATFORM" = "linux" ]; then
+    CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tabcurb"
+  fi
+  rm -f "$HOME/.local/bin/tabcurb-host"
+  if [ ! -L "$CONFIG_DIR" ]; then
+    rm -f "$CONFIG_DIR"/{host.json,host.lock,update-state.json,update.lock}
+  fi
+  if [ ! -L "$APP_DIR" ]; then
+    rm -f "$APP_DIR/tabcurb-host"
+    remove_extension_files "$APP_DIR/extension"
+  fi
+  # Nonempty directories may contain user backups.
+  rmdir "$CONFIG_DIR" "$APP_DIR" 2>/dev/null || true
   echo "TabCurb Local Companion removed."
   echo "Removed companion binary, local settings, and browser registrations."
   echo "Your cloud backup folder (if Folder Sync was enabled) was left untouched."

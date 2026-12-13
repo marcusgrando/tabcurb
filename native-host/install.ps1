@@ -40,18 +40,42 @@ function Find-ChromiumBrowser {
     return $null
 }
 
+function Assert-TabCurbDirectory([string]$Directory) {
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return }
+    if ((Get-Item -LiteralPath $Directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to change a linked directory: $Directory"
+    }
+}
+
+function Remove-TabCurbFiles([string]$Directory, [string[]]$Names) {
+    Assert-TabCurbDirectory $Directory
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return }
+    foreach ($Name in $Names) {
+        $File = Join-Path $Directory $Name
+        if (Test-Path -LiteralPath $File -PathType Leaf) { Remove-Item -LiteralPath $File -Force }
+    }
+    if (-not (Get-ChildItem -LiteralPath $Directory -Force)) { [IO.Directory]::Delete($Directory) }
+}
+
+function Remove-TabCurbExtensionFiles([string]$Directory) {
+    Assert-TabCurbDirectory (Split-Path -Parent $Directory)
+    Assert-TabCurbDirectory $Directory
+    Remove-TabCurbFiles (Join-Path $Directory "icons") @("icon16.png", "icon48.png", "icon128.png")
+    Remove-TabCurbFiles $Directory @(
+        "manifest.json", "background.js", "form-observer.js", "ui.css", "ui.svg",
+        "popup.html", "popup.css", "popup.js", "options.html", "options.css", "options.js"
+    )
+}
+
 if ($Uninstall) {
     foreach ($Key in $RegistryKeys) {
         if (Test-Path $Key) {
             Remove-Item -Path $Key -Recurse -Force
         }
     }
-    if (Test-Path $InstallDir) {
-        Remove-Item -Path $InstallDir -Recurse -Force
-    }
-    if (Test-Path $ConfigDir) {
-        Remove-Item -Path $ConfigDir -Recurse -Force
-    }
+    Remove-TabCurbExtensionFiles (Join-Path $InstallDir "extension")
+    Remove-TabCurbFiles $InstallDir @("tabcurb-host.exe", "com.tabcurb.host.json", "com.tabcurb.host.json.lock")
+    Remove-TabCurbFiles $ConfigDir @("host.json", "host.lock", "update-state.json", "update.lock")
     Write-Host "TabCurb Local Companion removed." -ForegroundColor Green
     Write-Host "Removed companion binary, local settings, and browser registrations."
     Write-Host "Your cloud backup folder (if Folder Sync was enabled) was left untouched."

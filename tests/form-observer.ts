@@ -51,7 +51,8 @@ try {
     <input form="draft" type="radio" name="group" id="a" checked>
     <input form="draft" type="radio" name="group" id="b">
     <select form="draft" size="2"><option selected>A</option><option>B</option></select>
-    <form id="ajax-form">
+    <iframe name="saved" hidden></iframe>
+    <form id="ajax-form" action="/saved" target="saved">
       <input id="ajax-title" value="Saved v1">
       <div id="ajax-note" contenteditable="true"></div>
       <button id="ajax-save" type="submit">Save</button>
@@ -62,12 +63,16 @@ try {
       document.querySelector("#title").value = "Existing plan";
       window.rejectNextSubmit = false;
       document.querySelector("#ajax-form").addEventListener("submit", e => {
+        if (!window.rejectNextSubmit && !window.failSave) return;
         e.preventDefault();
         const input = document.querySelector("#ajax-title");
         if (window.rejectNextSubmit) {
           input.setAttribute("aria-invalid", "true");
         } else {
           input.removeAttribute("aria-invalid");
+          fetch("/save", { method: "POST" }).then(response => {
+            document.body.dataset.saved = String(response.status);
+          });
         }
       });
     </script>` }));
@@ -201,7 +206,7 @@ try {
   await expectDirty(true, "form selection changed");
   await page.locator("select").press("ArrowUp");
   await expectDirty(false, "selection restored");
-  const editor = page.frameLocator("iframe").locator("[contenteditable]");
+  const editor = page.frameLocator("iframe[src]").locator("[contenteditable]");
   await editor.press("End");
   await editor.press("x");
   await expectDirty(true, "trusted edit in a cross-origin frame");
@@ -211,7 +216,8 @@ try {
   await editor.fill("Note");
   await expectDirty(false, "rich text restored after replacing its contents");
 
-  // AJAX form submit: failed validation keeps protection; valid submit re-baselines saved values.
+  await context.route(url + "save", route => route.fulfill({ status: 500, body: "Save failed" }));
+  await context.route(url + "saved*", route => route.fulfill({ status: 200, body: "Saved" }));
   const ajaxTitle = page.locator("#ajax-title");
   const ajaxNote = page.locator("#ajax-note");
   await ajaxTitle.press("End");
@@ -223,10 +229,16 @@ try {
   await page.locator("#ajax-save").click();
   await Bun.sleep(50);
   await expectDirty(true, "failed AJAX form validation keeps draft protected");
-  await page.evaluate(() => { (window as unknown as { rejectNextSubmit: boolean }).rejectNextSubmit = false; });
+  await page.evaluate(() => { Object.assign(window, { rejectNextSubmit: false, failSave: true }); });
+  await page.locator("#ajax-save").click();
+  await page.waitForFunction(() => document.body.dataset.saved === "500");
+  await options.bringToFront();
+  assert.equal((await status()).protectedReason, "Form", "an intercepted submit can still fail after validation");
+  await page.bringToFront();
+  await page.evaluate(() => { Object.assign(window, { failSave: false }); });
   await page.locator("#ajax-save").click();
   await Bun.sleep(50);
-  await expectDirty(false, "valid AJAX form submit clears protection and re-baselines fields");
+  await expectDirty(false, "native form submission re-baselines fields");
   await ajaxTitle.press("End");
   await ajaxTitle.press("3");
   await expectDirty(true, "subsequent edit after submit is protected");

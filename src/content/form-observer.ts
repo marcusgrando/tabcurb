@@ -241,10 +241,10 @@ function installObserver() {
     }
     const form = event.target;
     if (!(form instanceof HTMLFormElement)) return;
-    // Defer one tick so SPA submit handlers can apply validation state (e.g. aria-invalid)
-    // or clear/unmount fields before we re-baseline.
+    // An app can cancel submission and fail to save later. Wait for its handlers
+    // and keep the original draft until the field is reverted or removed.
     setTimeout(() => {
-      if (controller.signal.aborted || !isConnected(form)) return;
+      if (!event.isTrusted || event.defaultPrevented || controller.signal.aborted || !isConnected(form)) return;
       let nativelyValid = true;
       try {
         nativelyValid = formCheckValidity ? formCheckValidity.call(form) : form.checkValidity();

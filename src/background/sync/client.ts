@@ -201,10 +201,9 @@ export async function setDeviceName(rawName: string): Promise<DeviceIdentity> {
   return { deviceId: next.deviceId, deviceName: next.deviceName, hostname: next.hostname };
 }
 
-export async function replaceDeviceIdentity(rawDeviceId: string, preferredName?: string): Promise<DeviceIdentity> {
+export async function prepareDeviceIdentity(deviceId: string, preferredName?: string): Promise<StoredDeviceIdentity> {
   const stored = await chrome.storage.local.get(DEVICE_IDENTITY_KEY);
   const existing = stored[DEVICE_IDENTITY_KEY] as Partial<StoredDeviceIdentity> | undefined;
-  const deviceId = sanitizeDeviceId(rawDeviceId);
   const hostname = existing?.hostname;
   const customName = existing?.deviceNameSource === "custom" ? existing.deviceName : undefined;
   const trimmedPreferred = preferredName?.trim().slice(0, 64);
@@ -222,14 +221,11 @@ export async function replaceDeviceIdentity(rawDeviceId: string, preferredName?:
     deviceName = hostname || trimmedPreferred || existing?.deviceName || DEFAULT_DEVICE_NAME;
   }
 
-  const next: StoredDeviceIdentity = {
-    deviceId,
-    deviceName,
-    hostname,
-    deviceNameSource,
-  };
-  await chrome.storage.local.set({ [DEVICE_IDENTITY_KEY]: next });
-  return { deviceId: next.deviceId, deviceName: next.deviceName, hostname: next.hostname };
+  return { deviceId, deviceName, hostname, deviceNameSource };
+}
+
+export async function saveDeviceIdentity(identity: StoredDeviceIdentity): Promise<void> {
+  await chrome.storage.local.set({ [DEVICE_IDENTITY_KEY]: identity });
 }
 
 export async function isFolderSyncOptedIn(): Promise<boolean> {
@@ -482,7 +478,7 @@ export async function syncDeleteDeviceFolder(
   return Boolean(resp?.ok);
 }
 
-export async function writeDeviceMeta(syncDir: string, identity: DeviceIdentity, now: number): Promise<void> {
+export async function writeDeviceMeta(syncDir: string, identity: DeviceIdentity, now: number): Promise<boolean> {
   const meta: DeviceMeta = {
     schemaVersion: 1,
     deviceId: identity.deviceId,
@@ -490,5 +486,5 @@ export async function writeDeviceMeta(syncDir: string, identity: DeviceIdentity,
     ...(identity.hostname ? { hostname: identity.hostname } : {}),
     lastSeenAt: now,
   };
-  await syncWriteJson(syncDir, identity.deviceId, `devices/${identity.deviceId}/meta.json`, meta);
+  return syncWriteJson(syncDir, identity.deviceId, `devices/${identity.deviceId}/meta.json`, meta);
 }

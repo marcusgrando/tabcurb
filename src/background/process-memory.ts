@@ -286,9 +286,6 @@ export function computeChromeMemoryBreakdown(
       }
     }
     otherRendererProcessBytes.sort((a, b) => b - a);
-    if (otherRendererProcessBytes.length > 64) {
-      otherRendererProcessBytes.length = 64;
-    }
   }
 
   return {
@@ -314,6 +311,6 @@ export function computeChromeMemoryBreakdown(
     videoCaptureServiceBytes: raw.videoCaptureServiceBytes ?? 0,
     otherBytes,
     otherRenderersCount: otherRendererProcessBytes.length,
-    otherRendererProcessBytes,
+    otherRendererProcessBytes: otherRendererProcessBytes.slice(0, 64),
   };
 }

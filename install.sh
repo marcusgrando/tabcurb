@@ -176,15 +176,38 @@ open_browser_extensions() {
   return 0
 }
 
+remove_extension_files() {
+  local dir="$1"
+  if [ -L "$dir" ]; then
+    echo "Refusing to change a symlinked extension directory: $dir" >&2
+    return 1
+  fi
+  rm -f "$dir"/{manifest.json,background.js,form-observer.js,ui.css,ui.svg}
+  rm -f "$dir"/{options,popup}.{html,js,css}
+  if [ ! -L "$dir/icons" ]; then
+    rm -f "$dir/icons"/icon{16,48,128}.png
+  fi
+  rmdir "$dir/icons" "$dir" 2>/dev/null || true
+}
+
 if [ "$UNINSTALL" -eq 1 ]; then
   for DIR in "${HOST_DIRS[@]}"; do
     rm -f "$DIR/com.tabcurb.host.json" "$DIR/com.tabcurb.host.json.lock"
   done
-  rm -rf "$APP_DIR"
-  rm -f "$HOME/.local/bin/tabcurb-host"
+  CONFIG_DIR="$APP_DIR"
   if [ "$PLATFORM" = "linux" ]; then
-    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/tabcurb"
+    CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tabcurb"
   fi
+  rm -f "$HOME/.local/bin/tabcurb-host"
+  if [ ! -L "$CONFIG_DIR" ]; then
+    rm -f "$CONFIG_DIR"/{host.json,host.lock,update-state.json,update.lock}
+  fi
+  if [ ! -L "$APP_DIR" ]; then
+    rm -f "$APP_DIR/tabcurb-host"
+    remove_extension_files "$APP_DIR/extension"
+  fi
+  # Nonempty directories may contain user backups.
+  rmdir "$CONFIG_DIR" "$APP_DIR" 2>/dev/null || true
   printf '%sTabCurb removed.%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
   echo "Removed TabCurb files, local settings, and native host manifests."
   echo "Your cloud backup folder (if Folder Sync was enabled) was left untouched."
@@ -279,8 +302,15 @@ mkdir -p "$TMP_DIR/extracted"
 unzip -qo "$TMP_DIR/extension.zip" -d "$TMP_DIR/extracted"
 
 mkdir -p "$APP_DIR"
-rm -rf "$EXT_DIR"
-mv "$TMP_DIR/extracted" "$EXT_DIR"
+if [ -L "$EXT_DIR/icons" ]; then
+  fail "Refusing to update a linked icons directory."
+fi
+remove_extension_files "$EXT_DIR"
+if [ -d "$EXT_DIR" ]; then
+  cp -R "$TMP_DIR/extracted/." "$EXT_DIR/"
+else
+  mv "$TMP_DIR/extracted" "$EXT_DIR"
+fi
 
 CANON_EXT_DIR="$(cd "$EXT_DIR" && pwd -P)"
 EXT_ID="$(compute_extension_id "$CANON_EXT_DIR")"

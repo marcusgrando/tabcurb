@@ -253,6 +253,7 @@ export interface SessionSnapshot {
 
 export interface SnapshotListItem {
   id: string;
+  complete: boolean;
   capturedAt: number;
   tabCount: number;
   windowCount: number;

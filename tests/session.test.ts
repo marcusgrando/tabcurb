@@ -198,6 +198,9 @@ describe("session snapshots and recovery", () => {
     );
     expect(snap?.tabCount).toBe(1);
     expect(snap?.tabs[0]!.url).toBe("https://example1.com/page");
+    expect(snap?.complete).toBe(false);
+    await expect(captureSessionSnapshot([makeTab(2, { url: hugeUrl })], { force: true, now: t0 + 1 }))
+      .rejects.toThrow(/4096 characters/);
 
     // Simulate QuotaExceededError when storing more than 1 snapshot
     const origSet = chrome.storage.local.set;
@@ -452,6 +455,20 @@ describe("session snapshots and recovery", () => {
     expect(res.windowsCreated).toBeLessThanOrEqual(50);
     expect(createdWinCount).toBeLessThanOrEqual(50);
     expect(res.restored).toBe(60);
+  });
+
+  test("refuses captures above the restore limit before replacing a usable backup", async () => {
+    const now = 1_700_000_000_000;
+    const tabs = Array.from({ length: 2000 }, (_, i) => makeTab(i));
+    const first = await captureSessionSnapshot([...tabs, makeTab(2000, { url: "chrome://settings" })], { force: true, now });
+    expect(first?.tabCount).toBe(2000);
+    expect(first?.complete).toBe(true);
+    for (const force of [true, false]) {
+      await expect(captureSessionSnapshot([...tabs, makeTab(2000)], {
+        now: now + SNAPSHOT_INTERVAL_MS, force,
+      })).rejects.toThrow(/2000 tabs/);
+    }
+    expect((await loadSnapshots()).map(s => s.id)).toEqual([first!.id]);
   });
 
   test("refuses to restore snapshots exceeding MAX_RESTORE_TABS without creating tabs or windows", async () => {

@@ -26,6 +26,47 @@ pub fn uninstall_host() -> Result<UninstallReport, String> {
     Ok(execute_uninstall(&targets))
 }
 
+impl UninstallTargets {
+    fn add_config(&mut self, dir: PathBuf) {
+        if dir.is_symlink() {
+            return;
+        }
+        for name in ["host.json", "host.lock", "update-state.json", "update.lock"] {
+            self.files.push(dir.join(name));
+        }
+        self.dirs.push(dir);
+    }
+
+    fn add_extension(&mut self, dir: PathBuf) {
+        if dir.is_symlink() {
+            return;
+        }
+        for name in [
+            "manifest.json",
+            "background.js",
+            "form-observer.js",
+            "ui.css",
+            "ui.svg",
+            "popup.html",
+            "popup.css",
+            "popup.js",
+            "options.html",
+            "options.css",
+            "options.js",
+        ] {
+            self.files.push(dir.join(name));
+        }
+        let icons = dir.join("icons");
+        if !icons.is_symlink() {
+            for name in ["icon16.png", "icon48.png", "icon128.png"] {
+                self.files.push(icons.join(name));
+            }
+            self.dirs.push(icons);
+        }
+        self.dirs.push(dir);
+    }
+}
+
 fn collect_targets() -> Result<UninstallTargets, String> {
     let mut targets = UninstallTargets::default();
 
@@ -55,9 +96,12 @@ fn collect_targets() -> Result<UninstallTargets, String> {
             targets.files.push(base.join("com.tabcurb.host.json"));
             targets.files.push(base.join("com.tabcurb.host.json.lock"));
         }
-        targets
-            .dirs
-            .push(home.join("Library/Application Support/TabCurb"));
+        let app = home.join("Library/Application Support/TabCurb");
+        if !app.is_symlink() {
+            targets.files.push(app.join("tabcurb-host"));
+            targets.add_extension(app.join("extension"));
+            targets.add_config(app);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -83,22 +127,31 @@ fn collect_targets() -> Result<UninstallTargets, String> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/share"));
-        targets.dirs.push(config_base.join("tabcurb"));
-        targets.dirs.push(data_base.join("tabcurb"));
+        targets.add_config(config_base.join("tabcurb"));
+        let app = data_base.join("tabcurb");
+        if !app.is_symlink() {
+            targets.files.push(app.join("tabcurb-host"));
+            targets.add_extension(app.join("extension"));
+            targets.dirs.push(app);
+        }
     }
 
     #[cfg(target_os = "windows")]
     {
         if let Some(appdata) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            targets.dirs.push(PathBuf::from(appdata).join("TabCurb"));
+            targets.add_config(PathBuf::from(appdata).join("TabCurb"));
         }
         if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             let app_dir = PathBuf::from(local).join("TabCurb");
-            targets.files.push(app_dir.join("com.tabcurb.host.json"));
-            targets.files.push(app_dir.join("com.tabcurb.host.json.lock"));
-            targets.dirs.push(app_dir.join("extension"));
-            targets.deferred_exe = Some(app_dir.join("tabcurb-host.exe"));
-            targets.deferred_dir = Some(app_dir);
+            if !app_dir.is_symlink() {
+                targets.files.push(app_dir.join("com.tabcurb.host.json"));
+                targets
+                    .files
+                    .push(app_dir.join("com.tabcurb.host.json.lock"));
+                targets.add_extension(app_dir.join("extension"));
+                targets.deferred_exe = Some(app_dir.join("tabcurb-host.exe"));
+                targets.deferred_dir = Some(app_dir);
+            }
         }
         targets.registry_keys = vec![
             r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.tabcurb.host".to_string(),
@@ -125,9 +178,14 @@ fn execute_uninstall(targets: &UninstallTargets) -> UninstallReport {
     }
 
     for dir in &targets.dirs {
-        match fs::remove_dir_all(dir) {
+        // A sync folder can be anywhere under an install or config directory.
+        match fs::remove_dir(dir) {
             Ok(()) => report.removed.push(dir.display().to_string()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) => {}
             Err(err) => report
                 .warnings
                 .push(format!("could not remove {}: {err}", dir.display())),
@@ -208,7 +266,7 @@ mod windows_cleanup {
               if(-not $e -or -not (Test-Path -LiteralPath $e)){break}\
               Start-Sleep -Milliseconds 200\
             };\
-            if($d -and (Test-Path -LiteralPath $d)){Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue}";
+            if($d -and (Test-Path -LiteralPath $d)){try{[IO.Directory]::Delete($d)}catch [IO.IOException]{}}";
 
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", SCRIPT])
@@ -227,11 +285,6 @@ mod windows_cleanup {
                 if let Some(p) = exe {
                     if exe_exists {
                         report.removed.push(p.display().to_string());
-                    }
-                }
-                if let Some(d) = dir {
-                    if dir_exists {
-                        report.removed.push(d.display().to_string());
                     }
                 }
             }
@@ -267,14 +320,14 @@ mod tests {
         fs::write(cfg_dir.join("update-state.json"), b"{}").unwrap();
         fs::write(backup_dir.join("index.json"), b"{\"snapshots\":[]}").unwrap();
 
-        let targets = UninstallTargets {
+        let mut targets = UninstallTargets {
             files: vec![
                 bin.clone(),
                 manifest.clone(),
                 manifest_lock.clone(),
                 root.join("does-not-exist"),
             ],
-            dirs: vec![cfg_dir.clone(), root.join("missing-dir")],
+            dirs: vec![root.join("missing-dir")],
             #[cfg(target_os = "windows")]
             registry_keys: Vec::new(),
             #[cfg(target_os = "windows")]
@@ -283,15 +336,29 @@ mod tests {
             deferred_dir: None,
         };
 
+        targets.add_config(cfg_dir.clone());
         let report = execute_uninstall(&targets);
-        assert!(report.warnings.is_empty(), "unexpected warnings: {:?}", report.warnings);
+        assert!(
+            report.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            report.warnings
+        );
         assert!(!bin.exists());
         assert!(!manifest.exists());
         assert!(!manifest_lock.exists());
         assert!(!cfg_dir.exists());
         // Cloud backup folder must remain intact.
         assert!(backup_dir.join("index.json").exists());
-        assert_eq!(report.removed.len(), 4);
+        assert_eq!(report.removed.len(), 6);
+
+        let nested = cfg_dir.join("backups/devices/laptop/snapshots");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("draft.json"), b"{}").unwrap();
+        fs::write(cfg_dir.join("host.json"), b"{}").unwrap();
+        let report = execute_uninstall(&targets);
+        assert!(report.warnings.is_empty());
+        assert!(nested.join("draft.json").exists());
+        assert!(!cfg_dir.join("host.json").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

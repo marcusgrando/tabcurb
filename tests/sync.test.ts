@@ -19,6 +19,7 @@ import {
 } from "../src/background/sync.ts";
 import {
   adoptDeviceHistory,
+  syncLocalSnapshots,
   setSyncFolder,
   captureSessionSnapshot,
   deleteSnapshot,
@@ -421,7 +422,7 @@ describe("multi-device single-writer folder sync integration", () => {
       complete: true,
       id: "snap-1",
       capturedAt: now + 1000,
-      tabCount: 2,
+      tabCount: 1,
       windowCount: 1,
       trigger: "auto",
       tabs: [{ url: "https://a.com", title: "A", pinned: false, kept: false, windowId: 1 }],
@@ -430,7 +431,7 @@ describe("multi-device single-writer folder sync integration", () => {
       complete: true,
       id: "snap-2",
       capturedAt: now + 2000,
-      tabCount: 3,
+      tabCount: 1,
       windowCount: 1,
       trigger: "auto",
       tabs: [{ url: "https://b.com", title: "B", pinned: false, kept: false, windowId: 1 }],
@@ -975,6 +976,150 @@ describe("multi-device single-writer folder sync integration", () => {
     expect((await removeSyncedDevice("dev-other")).ok).toBe(true);
     expect(Array.from(virtualFs.keys()).some((k) => k.startsWith("devices/dev-other/"))).toBe(false);
   });
+
+  for (const damage of [
+    "missing index", "missing entry", "invalid count", "wrong body", "missing body", "write failure",
+    "conflicting copy", "missing target index", "late arrival", "unassembled index", "late target", "metadata failure",
+  ]) {
+    test(`adoption preserves the source on ${damage}`, async () => {
+      const now = 1_700_000_000_000;
+      const src = "devices/dev-mac";
+      virtualFs.set("devices/previous/meta.json", JSON.stringify({ deviceName: hostHostname, hostname: hostHostname }));
+      const saved = await captureSessionSnapshot([{
+        id: 1, url: "https://work.test", windowId: 1, title: "Work", pinned: false, active: true, audible: false, discarded: false,
+      }], { force: true, now });
+      delete storageData["tabCurb.sessionSnapshots"];
+      const [entry] = await listSyncedSnapshots();
+      const path = src + "/index.json";
+      const index = JSON.parse(virtualFs.get(path)!);
+      if (damage === "missing index") virtualFs.delete(path);
+      if (damage === "missing entry") virtualFs.set(path, JSON.stringify({ ...index, snapshots: [] }));
+      if (damage === "invalid count") {
+        delete index.snapshots[0].tabCount;
+        virtualFs.set(path, JSON.stringify(index));
+      }
+      if (damage === "wrong body") virtualFs.set(entry!.relPath!, JSON.stringify({ ...saved, id: "wrong" }));
+      if (damage === "missing body") virtualFs.delete(entry!.relPath!);
+      if (damage === "write failure") failNextIndexWrite = true;
+      if (damage === "late target" || damage === "metadata failure") {
+        const send = chrome.runtime.sendNativeMessage;
+        Object.assign(chrome.runtime, { sendNativeMessage: (host: string, req: { cmd: string; relPath?: string }) => {
+          if (damage === "metadata failure" && req.cmd === "sync_write" && req.relPath === "devices/previous/meta.json") {
+            return { ok: false };
+          }
+          if (damage === "late target" && req.cmd === "sync_write" && req.relPath?.startsWith("devices/previous/snapshots/")) {
+            const relPath = "devices/previous/snapshots/late.json";
+            virtualFs.set(relPath, JSON.stringify({ ...saved, id: "late" }));
+            virtualFs.set("devices/previous/index.json", JSON.stringify({
+              ...index, deviceId: "previous", snapshots: [{ ...index.snapshots[0], id: "late", relPath }],
+            }));
+          }
+          return send(host, req);
+        } });
+      }
+      if (damage === "unassembled index") {
+        virtualFs.delete(path);
+        virtualFs.delete(entry!.relPath!);
+        virtualFs.set(src + "/index-parts/11111111-1111-4111-8111-111111111111-p1.json", JSON.stringify(index));
+      }
+      if (damage === "late arrival") {
+        const send = chrome.runtime.sendNativeMessage;
+        Object.assign(chrome.runtime, { sendNativeMessage: (host: string, req: { cmd: string; relPath?: string }) => {
+          if (req.cmd === "sync_write" && req.relPath === "devices/previous/index.json") {
+            virtualFs.set(src + "/snapshots/late.json", JSON.stringify({ ...saved, id: "late" }));
+          }
+          return send(host, req);
+        } });
+      }
+      if (damage === "conflicting copy" || damage === "missing target index") {
+        const relPath = "devices/previous/snapshots/conflict.json";
+        virtualFs.set(relPath, JSON.stringify({ ...saved, tabs: [{ ...saved!.tabs[0], url: "https://other.test" }] }));
+        if (damage === "conflicting copy") {
+          virtualFs.set("devices/previous/index.json", JSON.stringify({
+            ...index, deviceId: "previous", snapshots: [{ ...index.snapshots[0], relPath }],
+          }));
+        }
+      }
+      const before = [...virtualFs.entries()].filter(([key]) => key.startsWith(src));
+      const result = await adoptDeviceHistory("previous");
+      if (damage === "late target") expect(virtualFs.get("devices/previous/index.json")).toContain('"id":"late"');
+      expect(result.ok).toBe(false);
+      expect((await getSyncStatus()).deviceId).toBe("dev-mac");
+      for (const [key, content] of before) expect(virtualFs.get(key)).toBe(content);
+      if (damage === "late arrival") expect(virtualFs.has(src + "/snapshots/late.json")).toBe(true);
+      if (damage === "missing target index") {
+        expect([...virtualFs.keys()].filter(path => path.startsWith("devices/previous/snapshots/"))).toHaveLength(1);
+      }
+      if (damage === "write failure") expect((await adoptDeviceHistory("previous")).ok).toBe(true);
+    });
+  }
+
+  test("invalid deletion records never remove or republish a snapshot", async () => {
+    const now = 1_700_000_000_000;
+    const saved = await captureSessionSnapshot([{
+      id: 1, url: "https://work.test", windowId: 1, title: "Work", pinned: false, active: true, audible: false, discarded: false,
+    }], { force: true, now });
+    const [entry] = await listSyncedSnapshots();
+    const marker = `devices/dev-mac/snapshots/deleted-${saved!.id}.json`;
+    const body = virtualFs.get(entry!.relPath!)!;
+    for (const value of ["", "{", "null", "[]", "1", "{}", ...Array.from(saved!.id, (_, i) =>
+      JSON.stringify({ id: saved!.id.slice(0, i) + "/" + saved!.id.slice(i + 1) }))]) {
+      virtualFs.set(marker, value);
+      expect((await syncLocalSnapshots(now)).ok).toBe(false);
+      expect((await listSyncedSnapshots()).map(s => s.id)).toEqual([saved!.id]);
+      expect((await readSyncedSnapshot(entry!.relPath!))?.id).toBe(saved!.id);
+      expect(virtualFs.get(entry!.relPath!)).toBe(body);
+      expect((await loadSnapshots())[0]?.id).toBe(saved!.id);
+      virtualFs.delete(entry!.relPath!);
+      expect((await syncLocalSnapshots(now)).uploaded).toBe(0);
+      virtualFs.set(entry!.relPath!, body);
+    }
+  });
+
+  test("same snapshot ID on two devices keeps their lists, details and deletes separate", async () => {
+    const now = 1_700_000_000_000;
+    const saved = await captureSessionSnapshot([{
+      id: 1, url: "https://work.test", windowId: 1, title: "Work", pinned: false, active: true, audible: false, discarded: false,
+    }], { force: true, now });
+    const owner = storageData;
+    storageData = { ...owner, "tabCurb.deviceIdentity": { deviceId: "other" } };
+    const other = { ...saved!, tabs: [{ ...saved!.tabs[0]!, url: "https://other.test" }] };
+    expect(await pushSnapshotToSync(other, now)).toBe(true);
+    storageData = owner;
+    const listed = await listAllSnapshots();
+    expect(listed.map(s => s.deviceId).sort()).toEqual(["dev-mac", "other"]);
+    const row = listed.find(s => s.deviceId === "other")!;
+    expect((await getSnapshotDetails(row.id, row.relPath))?.tabs[0]?.url).toBe("https://other.test");
+    expect(await deleteSnapshot(row.id, activeSyncDir, "other")).toBe(true);
+    expect((await syncLocalSnapshots(now + 1)).ok).toBe(true);
+    expect((await getSnapshotDetails(row.id))?.tabs[0]?.url).toBe("https://work.test");
+    expect((await listAllSnapshots()).map(s => s.deviceId)).toEqual(["dev-mac"]);
+  });
+
+  for (const delayed of [false, true]) {
+    test(`remote deletion survives owner sync with delayed files = ${delayed}`, async () => {
+      const now = 1_700_000_000_000;
+      const owner = storageData;
+      const saved = await captureSessionSnapshot([{
+        id: 1, url: "https://work.test/private", windowId: 1, title: "Work", pinned: false, active: true, audible: false, discarded: false,
+      }], { force: true, now });
+      const original = new Map(virtualFs);
+      storageData = { ...owner, "tabCurb.deviceIdentity": { deviceId: "other" } };
+      expect(await deleteSnapshot(saved!.id, activeSyncDir, "dev-mac")).toBe(true);
+      expect((await loadSnapshots())[0]?.id).toBe(saved!.id);
+      expect(await listSyncedSnapshots()).toHaveLength(0);
+      storageData = owner;
+      if (delayed) for (const [key, value] of original) virtualFs.set(key, value);
+      expect(await listSyncedSnapshots()).toHaveLength(0);
+      const sync = await syncLocalSnapshots(now + 1);
+      expect(sync).toMatchObject({ ok: true, uploaded: 0 });
+      expect(await listAllSnapshots()).toHaveLength(0);
+      expect(await listSyncedSnapshots()).toHaveLength(0);
+      const bodies = [...virtualFs.entries()].filter(([key]) => key.includes("/snapshots/"));
+      expect(bodies.map(([, content]) => JSON.parse(content))).toEqual([{ id: saved!.id }]);
+      expect((await syncPendingLocalSnapshots(loadSnapshots, now + 2)).uploaded).toBe(0);
+    });
+  }
 
   test("adopting an earlier device merges new snapshots and removes the temporary device folder", async () => {
     const now = 1_700_000_000_000;

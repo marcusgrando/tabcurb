@@ -24,6 +24,7 @@ import {
   loadPendingSnapshotDeletes,
   pushSnapshotToSync,
   readSyncedSnapshot,
+  syncPendingLocalSnapshots,
 } from "./sync.ts";
 import {
   enqueueActivityUpdate,
@@ -116,24 +117,26 @@ export async function clearSnapshots(): Promise<void> {
 
 export async function listAllSnapshots(): Promise<SnapshotListItem[]> {
   const syncDir = await getActiveSyncDir();
-  const [local, synced, pendingDeletes] = await Promise.all([
+  const [local, synced, pendingDeletes, identity] = await Promise.all([
     loadSnapshots(),
     listSyncedSnapshots(),
     loadPendingSnapshotDeletes(syncDir),
+    loadDeviceIdentity(),
   ]);
   const pendingSet = new Set(pendingDeletes);
   const byId = new Map<string, SnapshotListItem>();
 
   for (const item of synced) {
-    if (pendingSet.has(item.id)) continue;
-    byId.set(item.id, item);
+    byId.set(`${item.deviceId}/${item.id}`, item);
   }
 
   for (const snap of local) {
-    if (pendingSet.has(snap.id) || byId.has(snap.id)) continue;
+    const key = `${identity.deviceId}/${snap.id}`;
+    if (pendingSet.has(snap.id) || byId.has(key)) continue;
     const windowCount = snap.windowCount ?? Math.max(1, new Set(snap.tabs.map((t) => t.windowId)).size);
-    byId.set(snap.id, {
+    byId.set(key, {
       id: snap.id,
+      complete: snap.complete,
       capturedAt: snap.capturedAt,
       tabCount: snap.tabCount,
       windowCount,
@@ -153,12 +156,33 @@ export async function getSnapshotDetails(
   snapshotId: string,
   relPath?: string,
 ): Promise<SessionSnapshot | null> {
-  const local = await loadSnapshots();
-  let snapshot: SessionSnapshot | null = local.find((s) => s.id === snapshotId) ?? null;
-  if (!snapshot && relPath) {
-    snapshot = await readSyncedSnapshot(relPath);
+  if (relPath) {
+    const { deviceId } = await loadDeviceIdentity();
+    if (!relPath.startsWith(`devices/${deviceId}/snapshots/`)) {
+      const remote = await readSyncedSnapshot(relPath);
+      return remote?.id === snapshotId ? remote : null;
+    }
   }
+  const local = (await loadSnapshots()).find(s => s.id === snapshotId);
+  const snapshot = local ?? (relPath ? await readSyncedSnapshot(relPath) : null);
   return snapshot && snapshot.id === snapshotId ? snapshot : null;
+}
+
+async function removeLocalSnapshots(ids: Set<string>): Promise<boolean> {
+  const local = await loadSnapshots();
+  const remaining = local.filter(s => !ids.has(s.id));
+  if (remaining.length === local.length) return false;
+  const saved = await chrome.storage.local.get(UNPUBLISHED_MANUAL_IDS);
+  const protectedIds = saved[UNPUBLISHED_MANUAL_IDS] as string[] | undefined;
+  const changes: Record<string, unknown> = { [SNAPSHOTS_STORAGE_KEY]: remaining };
+  if (protectedIds) changes[UNPUBLISHED_MANUAL_IDS] = protectedIds.filter(id => !ids.has(id));
+  await chrome.storage.local.set(changes);
+  await clearWholeSnapshotCheck();
+  return true;
+}
+
+export function syncLocalSnapshots(now: number) {
+  return enqueueLocalSnapshotMutation(() => syncPendingLocalSnapshots(loadSnapshots, now, removeLocalSnapshots));
 }
 
 export async function deleteSnapshot(
@@ -166,23 +190,14 @@ export async function deleteSnapshot(
   folder?: string | null,
   ownerDeviceId?: string,
 ): Promise<boolean> {
-  const syncDir = folder === undefined ? await getActiveSyncDir() : folder;
-  const removedLocal = await enqueueLocalSnapshotMutation(async () => {
-    const local = await loadSnapshots();
-    const remaining = local.filter((s) => s.id !== id);
-    if (remaining.length !== local.length) {
-      const saved = await chrome.storage.local.get(UNPUBLISHED_MANUAL_IDS);
-      const protectedIds = saved[UNPUBLISHED_MANUAL_IDS] as string[] | undefined;
-      const changes: Record<string, unknown> = { [SNAPSHOTS_STORAGE_KEY]: remaining };
-      if (protectedIds?.includes(id)) changes[UNPUBLISHED_MANUAL_IDS] = protectedIds.filter(pending => pending !== id);
-      await chrome.storage.local.set(changes);
-      return true;
-    }
-    return false;
+  return enqueueLocalSnapshotMutation(async () => {
+    const syncDir = folder === undefined ? await getActiveSyncDir() : folder;
+    const own = !ownerDeviceId || ownerDeviceId === (await loadDeviceIdentity()).deviceId;
+    const removedLocal = own && await removeLocalSnapshots(new Set([id]));
+    const syncRemoved = await deleteSyncedSnapshot(id, syncDir, ownerDeviceId);
+    if (own && syncRemoved && !removedLocal) await clearWholeSnapshotCheck();
+    return removedLocal || syncRemoved;
   });
-  const syncRemoved = await deleteSyncedSnapshot(id, syncDir, ownerDeviceId);
-  if (removedLocal || syncRemoved) await clearWholeSnapshotCheck();
-  return removedLocal || syncRemoved;
 }
 
 export async function adoptDeviceHistory(
@@ -314,7 +329,7 @@ function sanitizeFavIconUrl(url: string | undefined): string | undefined {
 
 export type CachedGroups = Record<number, Pick<chrome.tabGroups.TabGroup, "title" | "color" | "collapsed">>;
 
-export async function buildSnapshotTabs(
+async function buildSnapshotTabs(
   tabs: TabSummary[],
   activity?: ActivityState,
   now = Date.now(),
@@ -323,16 +338,12 @@ export async function buildSnapshotTabs(
   const groupCache = new Map<number, { title?: string; color?: string; collapsed?: boolean }>();
   const out: SnapshotTab[] = [];
 
-  const sorted = [...tabs].sort((a, b) => {
+  const sorted = tabs.sort((a, b) => {
     if (a.windowId !== b.windowId) return a.windowId - b.windowId;
     return (a.index ?? 0) - (b.index ?? 0);
   });
 
   for (const tab of sorted) {
-    if (!isHttpUrl(tab.url)) continue;
-    // Skip pathological mega-URLs (e.g., 2 MB hash-state URLs) to protect storage quota.
-    if (tab.url.length > MAX_SNAPSHOT_URL_LEN) continue;
-
     let groupMeta: { title?: string; color?: string; collapsed?: boolean } = {};
     if (typeof tab.groupId === "number" && tab.groupId >= 0) {
       if (!groupCache.has(tab.groupId)) {
@@ -432,8 +443,16 @@ export async function captureSessionSnapshot(
     if (last && last.syncDir === syncDir && now >= last.checkedAt && now - last.checkedAt < intervalMs) return null;
   }
 
-  const snapshotTabs = await buildSnapshotTabs(tabs, options.activity, now, options.groups);
-  if (snapshotTabs.length === 0) return null;
+  const httpTabs = tabs.filter(tab => isHttpUrl(tab.url));
+  const eligible = httpTabs.filter(tab => tab.url.length <= MAX_SNAPSHOT_URL_LEN);
+  if (eligible.length > MAX_RESTORE_TABS) {
+    throw new Error(`Cannot save more than ${MAX_RESTORE_TABS} tabs. Close some tabs and try again.`);
+  }
+  if (httpTabs.length && !eligible.length && trigger === "manual") {
+    throw new Error(`All tab URLs exceed the limit of ${MAX_SNAPSHOT_URL_LEN} characters.`);
+  }
+  if (eligible.length === 0) return null;
+  const snapshotTabs = await buildSnapshotTabs(eligible, options.activity, now, options.groups);
 
   const windowIds = new Set(snapshotTabs.map((t) => t.windowId));
   const [windows, identity] = await Promise.all([
@@ -490,7 +509,7 @@ export async function captureSessionSnapshot(
     const created: SessionSnapshot = {
       id: crypto.randomUUID(),
       schemaVersion: 2,
-      complete: trigger !== "window_closed",
+      complete: trigger !== "window_closed" && snapshotTabs.length === httpTabs.length,
       capturedAt: now,
       tabCount: snapshotTabs.length,
       windowCount: Math.max(1, windowIds.size),
@@ -675,12 +694,8 @@ export async function restoreSessionSnapshot(
   try {
     const targetWindowId = options.targetWindowId ?? (await chrome.windows.getLastFocused()).id;
     if (targetWindowId === undefined || targetWindowId < 0) throw new Error("Restore needs an open browser window.");
-    const localSnapshots = await loadSnapshots();
-    let snapshot: SessionSnapshot | null = localSnapshots.find((s) => s.id === snapshotId) ?? null;
-    if (!snapshot && options.relPath) {
-      snapshot = await readSyncedSnapshot(options.relPath);
-    }
-    if (!snapshot || snapshot.id !== snapshotId || !Array.isArray(snapshot.tabs)) {
+    const snapshot = await getSnapshotDetails(snapshotId, options.relPath);
+    if (!snapshot || !Array.isArray(snapshot.tabs)) {
       throw new Error("Snapshot unavailable. Wait for the backup folder to sync and try again.");
     }
     if (snapshot.tabs.length > MAX_RESTORE_TABS) {

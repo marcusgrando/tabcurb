@@ -15,7 +15,8 @@ import {
   getReadySyncDir,
   getSyncStatus,
   loadDeviceIdentity,
-  replaceDeviceIdentity,
+  prepareDeviceIdentity,
+  saveDeviceIdentity,
   sendNativeCommand,
   shardByBytes,
   syncDeleteDeviceFolder,
@@ -39,6 +40,7 @@ export const GFS_DAILY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_SNAPSHOT_PARTS = 256;
 export const MAX_INDEX_PARTS = 256;
 export const MAX_RESTORE_TABS = 2000;
+const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 const INDEX_PART_NAME_RE = new RegExp(`^${UUID_PATTERN}-p[1-9]\\d*\\.json$`);
 
@@ -89,15 +91,31 @@ function isOwnedSnapshotRelPath(deviceId: string, relPath: string): boolean {
     filename.length > 5 &&
     !filename.includes("/") &&
     !filename.startsWith(".") &&
+    !filename.startsWith("deleted-") &&
     /^[a-zA-Z0-9._-]+$/.test(filename)
   );
+}
+
+function deletionPath(owner: string, id: string): string {
+  return `devices/${owner}/snapshots/deleted-${id}.json`;
+}
+
+async function readDeletion(
+  syncDir: string, reader: string, owner: string, id: string,
+): Promise<"deleted" | "missing" | "error"> {
+  if (!ID_RE.test(id)) return "error";
+  const record = await syncReadJsonResult<unknown>(syncDir, reader, deletionPath(owner, id));
+  if (record.status !== "ok") return record.status;
+  const value = record.value;
+  return value && typeof value === "object" && "id" in value && value.id === id &&
+    Object.keys(value).length === 1 ? "deleted" : "error";
 }
 
 function snapshotPartRelPath(primaryRelPath: string, partIndex: number): string {
   return `${primaryRelPath.slice(0, -".json".length)}_p${partIndex}.json`;
 }
 
-function buildSnapshotFilename(snapshot: SessionSnapshot): string {
+function buildSnapshotFilename(snapshot: Pick<SessionSnapshot, "id" | "capturedAt">): string {
   const iso = new Date(snapshot.capturedAt)
     .toISOString()
     .replace(/[:.]/g, "-");
@@ -191,7 +209,7 @@ function isValidIndexEntry(entry: unknown): entry is SnapshotIndexEntry {
   const e = entry as Partial<SnapshotIndexEntry>;
   return (
     typeof e.id === "string" &&
-    e.id.length > 0 &&
+    ID_RE.test(e.id) &&
     typeof e.relPath === "string" &&
     typeof e.capturedAt === "number" &&
     Number.isFinite(e.capturedAt) &&
@@ -205,6 +223,7 @@ async function readSnapshotIndex(
   syncDir: string,
   readerId: string,
   ownerId = readerId,
+  strict = false,
 ): Promise<SyncReadResult<DeviceSnapshotIndex>> {
   const base = `devices/${ownerId}`;
   const result = await syncReadJsonResult<DeviceSnapshotIndex>(syncDir, readerId, `${base}/index.json`);
@@ -212,6 +231,7 @@ async function readSnapshotIndex(
   const index = result.value;
   if (index?.deviceId !== ownerId || !Array.isArray(index.snapshots)) return { status: "error" };
   const validInitial = index.snapshots.filter(isValidIndexEntry);
+  if (strict && (index.schemaVersion !== 1 || validInitial.length !== index.snapshots.length)) return { status: "error" };
   if (index.generation === undefined && index.partCount === undefined) {
     return { status: "ok", value: { ...index, snapshots: validInitial } };
   }
@@ -234,7 +254,9 @@ async function readSnapshotIndex(
     if (!part || part.generation !== generation || part.partIndex !== i || !Array.isArray(part.snapshots)) {
       return { status: "error" };
     }
-    snapshots.push(...part.snapshots.filter(isValidIndexEntry));
+    const valid = part.snapshots.filter(isValidIndexEntry);
+    if (strict && valid.length !== part.snapshots.length) return { status: "error" };
+    snapshots.push(...valid);
   }
   return { status: "ok", value: { ...index, snapshots } };
 }
@@ -267,6 +289,7 @@ async function publishSnapshotIndex(
   const targetDeviceId = deviceId !== actorDeviceId ? deviceId : undefined;
   const base = `devices/${deviceId}`;
   const [first, ...overflow] = shardByBytes(index.snapshots);
+  if (overflow.length >= MAX_INDEX_PARTS) return false;
   const generation = overflow.length ? crypto.randomUUID() : undefined;
   for (const [position, snapshots] of overflow.entries()) {
     const partIndex = position + 1;
@@ -334,20 +357,7 @@ async function pruneUnpublishedPaths(syncDir: string, deviceId: string, entries:
   return failed.length === 0;
 }
 
-async function pushSnapshotUnlocked(
-  syncDir: string,
-  identity: DeviceIdentity,
-  snapshot: SessionSnapshot,
-  now: number,
-): Promise<boolean> {
-  const indexRead = await readSnapshotIndex(syncDir, identity.deviceId);
-  if (indexRead.status === "error") {
-    return false;
-  }
-
-  const entries: SnapshotIndexEntry[] =
-    indexRead.status === "ok" && Array.isArray(indexRead.value.snapshots) ? [...indexRead.value.snapshots] : [];
-
+function prepareSnapshot(identity: DeviceIdentity, snapshot: SessionSnapshot) {
   const relPath = `devices/${identity.deviceId}/snapshots/${buildSnapshotFilename(snapshot)}`;
   const tabChunks = shardByBytes(snapshot.tabs);
   const partCount = tabChunks.length;
@@ -372,6 +382,38 @@ async function pushSnapshotUnlocked(
     partCount: partCount > 1 ? partCount : undefined,
   };
 
+  const files = new Map<string, SyncedSnapshotPart | SyncedSnapshotEnvelope>();
+  for (let i = 1; i < partCount; i++) {
+    const part: SyncedSnapshotPart = {
+      schemaVersion: 2,
+      snapshotId: snapshot.id,
+      partIndex: i,
+      tabs: tabChunks[i]!,
+    };
+    files.set(snapshotPartRelPath(relPath, i), part);
+  }
+  files.set(relPath, enriched);
+  return { entry: nextEntry, files };
+}
+
+async function pushSnapshotUnlocked(
+  syncDir: string,
+  identity: DeviceIdentity,
+  snapshot: SessionSnapshot,
+  now: number,
+): Promise<boolean> {
+  if (snapshot.tabCount > MAX_RESTORE_TABS || snapshot.tabCount !== snapshot.tabs.length ||
+      await readDeletion(syncDir, identity.deviceId, identity.deviceId, snapshot.id) !== "missing") return false;
+  const indexRead = await readSnapshotIndex(syncDir, identity.deviceId);
+  if (indexRead.status === "error") {
+    return false;
+  }
+
+  const entries: SnapshotIndexEntry[] =
+    indexRead.status === "ok" && Array.isArray(indexRead.value.snapshots) ? [...indexRead.value.snapshots] : [];
+
+  const { entry: nextEntry, files } = prepareSnapshot(identity, snapshot);
+  if (files.size > MAX_SNAPSHOT_PARTS) return false;
   const deduped = [nextEntry, ...entries.filter((e) => e.id !== nextEntry.id)];
   const { keep, drop } = pruneSnapshotsGfs(deduped, now);
 
@@ -386,19 +428,9 @@ async function pushSnapshotUnlocked(
   // Either index can be live after an interruption. Keep cleanup candidates until the committed index identifies its files.
   await addPendingPrunePaths(syncDir, [...snapshotEntryPaths(nextEntry), ...drop.flatMap(snapshotEntryPaths)]);
 
-  for (let i = 1; i < partCount; i++) {
-    const part: SyncedSnapshotPart = {
-      schemaVersion: 2,
-      snapshotId: snapshot.id,
-      partIndex: i,
-      tabs: tabChunks[i]!,
-    };
-    const partOk = await syncWriteJson(syncDir, identity.deviceId, snapshotPartRelPath(relPath, i), part);
-    if (!partOk) return false;
+  for (const [path, contents] of files) {
+    if (!await syncWriteJson(syncDir, identity.deviceId, path, contents)) return false;
   }
-
-  const written = await syncWriteJson(syncDir, identity.deviceId, relPath, enriched);
-  if (!written) return false;
 
   if (!(await publishSnapshotIndex(syncDir, nextIndex))) return false;
   const pruned = await pruneUnpublishedPaths(syncDir, identity.deviceId, keep);
@@ -432,6 +464,9 @@ async function deleteSyncedSnapshotLocked(
   }
   const idx = indexRead.value;
   if (!isOwnedSnapshotRelPath(ownerDeviceId, target.relPath)) return "not_found";
+  if (!isOwn && !await syncWriteJson(syncDir, identity.deviceId, deletionPath(ownerDeviceId, id), { id }, ownerDeviceId)) {
+    return "retry";
+  }
 
   const failed = await deleteSnapshotPaths(syncDir, ownerDeviceId, snapshotEntryPaths(target), identity.deviceId);
   if (failed.length > 0) return "retry";
@@ -493,6 +528,7 @@ export async function deleteSyncedSnapshot(
 export async function syncPendingLocalSnapshots(
   loadLocalSnapshots: () => Promise<SessionSnapshot[]>,
   now = Date.now(),
+  removeLocal?: (ids: Set<string>) => Promise<boolean>,
 ): Promise<{ ok: boolean; uploaded: number; deleted: number }> {
   return enqueueSnapshotSync(async () => {
     const syncDir = await getReadySyncDir();
@@ -537,7 +573,32 @@ export async function syncPendingLocalSnapshots(
 
     const freshLocal = await loadLocalSnapshots();
     const stillPendingDeleteSet = new Set(await loadPendingSnapshotDeletes(syncDir));
-    const listedPaths = presentInFolder.size > 0 ? await listSnapshotPaths(syncDir, identity.deviceId) : null;
+    const owner = identity.deviceId;
+    const listedPaths = await listSnapshotPaths(syncDir, owner);
+    const removed = new Set<string>();
+    const candidates = new Set(freshLocal.map(s => s.id));
+    if (listedPaths) {
+      for (const id of presentInFolder.keys()) {
+        if (listedPaths.has(deletionPath(owner, id))) candidates.add(id);
+      }
+    }
+    for (const id of candidates) {
+      if (listedPaths && !listedPaths.has(deletionPath(owner, id))) continue;
+      const state = await readDeletion(syncDir, owner, owner, id);
+      if (state === "missing" && !listedPaths) continue;
+      stillPendingDeleteSet.add(id);
+      if (state !== "deleted") {
+        deleteOk = false;
+        continue;
+      }
+      removed.add(id);
+      if (presentInFolder.has(id)) {
+        const outcome = await deleteSyncedSnapshotLocked(syncDir, identity, id);
+        if (outcome === "retry") deleteOk = false;
+        if (outcome === "deleted") deleted++;
+      }
+    }
+    if (removed.size) await removeLocal?.(removed);
 
     let uploaded = 0;
     let uploadOk = true;
@@ -560,11 +621,23 @@ export async function syncPendingLocalSnapshots(
   });
 }
 
-/** Non-empty snapshot files, or null when the listing exceeds Chrome's native message limit. */
-async function listSnapshotPaths(syncDir: string, deviceId: string): Promise<Set<string> | null> {
-  const listing = await syncListFilesResult(syncDir, deviceId, `devices/${deviceId}/snapshots`);
+/** Empty bodies need repair. Empty deletion records must block repair until they can be verified. */
+async function listSnapshotPaths(syncDir: string, deviceId: string, owner = deviceId): Promise<Set<string> | null> {
+  const listing = await syncListFilesResult(syncDir, deviceId, `devices/${owner}/snapshots`);
   if (!listing.ok) return null;
-  return new Set(listing.files.filter(file => file.sizeBytes > 0).map(file => file.relPath));
+  return new Set(listing.files.filter(file => file.sizeBytes > 0 || file.relPath.includes("/deleted-")).map(file => file.relPath));
+}
+
+async function visibleEntries(syncDir: string, reader: string, index: DeviceSnapshotIndex): Promise<SnapshotIndexEntry[]> {
+  const paths = await listSnapshotPaths(syncDir, reader, index.deviceId);
+  if (!paths) return index.snapshots;
+  const entries = [];
+  for (const entry of index.snapshots) {
+    if (paths.has(deletionPath(index.deviceId, entry.id)) &&
+        await readDeletion(syncDir, reader, index.deviceId, entry.id) === "deleted") continue;
+    entries.push(entry);
+  }
+  return entries;
 }
 
 function hasListedFiles(entry: SnapshotIndexEntry, paths: Set<string>): boolean {
@@ -631,12 +704,13 @@ export async function listSyncedSnapshots(): Promise<SnapshotListItem[]> {
     const index = await readSnapshotIndex(syncDir, identity.deviceId, owner);
     if (index.status !== "ok") continue;
     const idx = index.value;
-    for (const entry of idx.snapshots) {
+    for (const entry of await visibleEntries(syncDir, identity.deviceId, idx)) {
       if (!isValidIndexEntry(entry) || !isOwnedSnapshotRelPath(idx.deviceId, entry.relPath)) continue;
       if (idx.deviceId === identity.deviceId && pendingSet.has(entry.id)) continue;
       if (!isValidPartCount(entry.partCount)) continue;
       results.push({
         id: entry.id,
+        complete: entry.complete,
         capturedAt: entry.capturedAt,
         tabCount: entry.tabCount,
         windowCount: entry.windowCount || 1,
@@ -699,11 +773,8 @@ export async function listSyncedDevices(): Promise<SyncedDeviceInfo[]> {
     const idx = index.status === "ok" ? index.value : null;
     if (!isCurrent && !meta && !idx) continue;
 
-    const visibleSnapshots = idx
-      ? isCurrent
-        ? idx.snapshots.filter((s) => !pendingSet.has(s.id))
-        : idx.snapshots
-      : [];
+    const entries = idx ? await visibleEntries(syncDir, status.deviceId, idx) : [];
+    const visibleSnapshots = isCurrent ? entries.filter(s => !pendingSet.has(s.id)) : entries;
     const newestCapturedAt = visibleSnapshots.reduce((max, s) => Math.max(max, s.capturedAt), 0);
     const lastSeenAtCandidates = [
       meta?.lastSeenAt ?? 0,
@@ -750,6 +821,55 @@ export async function removeSyncedDevice(targetDeviceId: string): Promise<{ ok: 
   });
 }
 
+async function readHistoryForAdoption(syncDir: string, reader: string, owner: string) {
+  const [index, listing] = await Promise.all([
+    readSnapshotIndex(syncDir, reader, owner, true),
+    syncListFilesResult(syncDir, reader, `devices/${owner}/snapshots`),
+  ]);
+  if (index.status === "error" || !listing.ok) return null;
+  if (index.status === "missing") {
+    const parts = await syncListFilesResult(syncDir, reader, `devices/${owner}/index-parts`);
+    if (!parts.ok || parts.files.length) return null;
+  }
+  const entries = new Map<string, SnapshotIndexEntry>();
+  const files = new Set(listing.files.map(file => file.relPath));
+  const unindexed = new Set(files);
+  if (index.status === "ok") {
+    for (const entry of index.value.snapshots) {
+      if (entries.has(entry.id) || !isOwnedSnapshotRelPath(owner, entry.relPath) ||
+          !isValidPartCount(entry.partCount) || entry.tabCount > MAX_RESTORE_TABS ||
+          files.has(deletionPath(owner, entry.id))) return null;
+      for (const path of snapshotEntryPaths(entry)) {
+        if (!unindexed.delete(path)) return null;
+      }
+      entries.set(entry.id, entry);
+    }
+  }
+  for (const path of unindexed) {
+    const marker = /\/deleted-([a-zA-Z0-9_-]{1,64})\.json$/.exec(path);
+    if (!marker) continue;
+    if (await readDeletion(syncDir, reader, owner, marker[1]!) !== "deleted") return null;
+    unindexed.delete(path);
+  }
+  const manifest = index.status === "ok" ? index.value : null;
+  // The cloud client can deliver a different generation while snapshots are being copied.
+  async function unchanged(): Promise<boolean> {
+    const current = await readHistoryForAdoption(syncDir, reader, owner);
+    if (!current || current.files.size !== files.size || JSON.stringify(current.index) !== JSON.stringify(manifest)) {
+      return false;
+    }
+    for (const path of files) if (!current.files.has(path)) return false;
+    return true;
+  }
+  return { index: manifest, entries, files, unindexed, unchanged };
+}
+
+function sameSnapshot(a: SessionSnapshot, b: SessionSnapshot): boolean {
+  const data = (s: SessionSnapshot) =>
+    [s.id, s.capturedAt, s.complete, s.trigger, s.label, s.tabCount, s.windowCount, s.windows, s.tabs];
+  return JSON.stringify(data(a)) === JSON.stringify(data(b));
+}
+
 export async function adoptSyncedDevice(
   targetDeviceId: string,
   loadLocalSnapshots: () => Promise<SessionSnapshot[]>,
@@ -765,95 +885,101 @@ export async function adoptSyncedDevice(
     }
     const oldDeviceId = status.deviceId;
     const syncDir = status.syncDir;
-    if (!targetDeviceId || targetDeviceId === oldDeviceId) {
+    if (!ID_RE.test(targetDeviceId) || targetDeviceId === oldDeviceId) {
       return { ok: false, migrated: 0, error: "Select another device to resume." };
     }
 
-    const [targetMeta, targetIndexRead] = await Promise.all([
+    const [targetMeta, source, target, local, pending] = await Promise.all([
       syncReadJson<DeviceMeta>(syncDir, oldDeviceId, `devices/${targetDeviceId}/meta.json`),
-      readSnapshotIndex(syncDir, oldDeviceId, targetDeviceId),
-    ]);
-    if (!targetMeta && targetIndexRead.status !== "ok") {
-      return { ok: false, migrated: 0, error: "Target device was not found in the sync folder." };
-    }
-    if (targetIndexRead.status === "error") {
-      return { ok: false, migrated: 0, error: "Target device history is still syncing. Try again in a moment." };
-    }
-
-    // Collect snapshots captured under the temporary deviceId before switching identity.
-    const [oldIndexRead, localSnaps, pendingDeletes] = await Promise.all([
-      readSnapshotIndex(syncDir, oldDeviceId, oldDeviceId),
+      readHistoryForAdoption(syncDir, oldDeviceId, oldDeviceId),
+      readHistoryForAdoption(syncDir, oldDeviceId, targetDeviceId),
       loadLocalSnapshots(),
       loadPendingSnapshotDeletes(syncDir),
     ]);
-    if (oldIndexRead.status === "error") {
-      return { ok: false, migrated: 0, error: "Could not read current device snapshots. Try again." };
+    const incomplete = { ok: false, migrated: 0, error: "Could not verify all backups. Sync the folder and try again." };
+    if (!source || !target || source.unindexed.size || pending.length) return incomplete;
+    if (!targetMeta && !target.index) {
+      return { ok: false, migrated: 0, error: "Target device was not found in the sync folder." };
     }
+    const preferredName = targetMeta?.deviceName || target.index?.deviceName;
+    if (preferredName !== undefined && typeof preferredName !== "string") return incomplete;
+    const nextIdentity = await prepareDeviceIdentity(targetDeviceId, preferredName);
+    const cached = new Map(local.map(s => [s.id, s]));
+    const candidates = new Map<string, SessionSnapshot | SnapshotIndexEntry>(cached);
+    for (const [id, entry] of source.entries) candidates.set(id, entry);
+    const expectedPaths = new Set<string>();
+    for (const candidate of candidates.values()) {
+      if (!Number.isFinite(new Date(candidate.capturedAt).getTime())) return incomplete;
+      expectedPaths.add(`devices/${targetDeviceId}/snapshots/${buildSnapshotFilename(candidate)}`);
+    }
+    for (const path of target.unindexed) {
+      if (!expectedPaths.has(path.replace(/_p[1-9]\d*\.json$/, ".json"))) return incomplete;
+    }
+    const additions: SnapshotIndexEntry[] = [];
+    for (const id of candidates.keys()) {
+      if (source.files.has(deletionPath(oldDeviceId, id)) || target.files.has(deletionPath(targetDeviceId, id))) {
+        return incomplete;
+      }
+      const entry = source.entries.get(id);
+      const copy = cached.get(id);
+      const snap: SyncedSnapshotEnvelope | null | undefined = entry
+        ? await readSnapshotFiles(syncDir, oldDeviceId, entry.relPath) : copy;
+      if (!snap || snap.id !== id || !ID_RE.test(id) ||
+          snap.tabCount > MAX_RESTORE_TABS || snap.tabs.length !== snap.tabCount ||
+          (entry && (entry.tabCount !== snap.tabCount || entry.capturedAt !== snap.capturedAt ||
+            (entry.partCount ?? 1) !== (snap.partCount ?? 1))) ||
+          (copy && !sameSnapshot(snap, copy))) return incomplete;
 
-    const pendingSet = new Set(pendingDeletes);
-    const toMigrate = new Map<string, SessionSnapshot>();
-    let allReadable = true;
+      const existing = target.entries.get(id);
+      if (existing) {
+        const body = await readSnapshotFiles(syncDir, oldDeviceId, existing.relPath);
+        if (!body || existing.tabCount !== snap.tabCount || !sameSnapshot(snap, body)) return incomplete;
+        continue;
+      }
 
-    if (oldIndexRead.status === "ok") {
-      for (const entry of oldIndexRead.value.snapshots) {
-        if (pendingSet.has(entry.id)) continue;
-        const body = await readSnapshotFiles(syncDir, oldDeviceId, entry.relPath);
-        if (body) {
-          toMigrate.set(body.id, body);
+      // A failed index write can leave a partial copy. Reuse only identical files.
+      const prepared = prepareSnapshot(nextIdentity, snap);
+      if (prepared.files.size > MAX_SNAPSHOT_PARTS) return incomplete;
+      for (const [path, contents] of prepared.files) {
+        if (target.files.has(path)) {
+          if (!target.unindexed.delete(path)) return incomplete;
+          const prior = await syncReadJson(syncDir, oldDeviceId, path);
+          if (JSON.stringify(prior) !== JSON.stringify(contents)) return incomplete;
         } else {
-          allReadable = false;
+          if (!await syncWriteJson(syncDir, oldDeviceId, path, contents, targetDeviceId)) return incomplete;
+          target.files.add(path);
         }
       }
+      const saved = await readSnapshotFiles(syncDir, oldDeviceId, prepared.entry.relPath);
+      if (!saved || !sameSnapshot(snap, saved)) return incomplete;
+      additions.push(prepared.entry);
     }
-    for (const snap of localSnaps) {
-      if (pendingSet.has(snap.id) || toMigrate.has(snap.id)) continue;
-      if (!snap.deviceId || snap.deviceId === oldDeviceId) {
-        toMigrate.set(snap.id, snap);
-      }
+    if (target.unindexed.size || !await target.unchanged()) return incomplete;
+
+    // Publish the merge once. Rotation must not discard a source backup mid-transfer.
+    const migrated = additions.length;
+    if (migrated) {
+      const snapshots = [...target.entries.values(), ...additions].sort((a, b) => b.capturedAt - a.capturedAt);
+      const published = await publishSnapshotIndex(syncDir, {
+        schemaVersion: 1, deviceId: targetDeviceId, deviceName: nextIdentity.deviceName, updatedAt: now, snapshots,
+      }, oldDeviceId);
+      if (!published) return incomplete;
+      const confirmed = await readSnapshotIndex(syncDir, oldDeviceId, targetDeviceId, true);
+      if (confirmed.status !== "ok" || JSON.stringify(confirmed.value.snapshots) !== JSON.stringify(snapshots)) return incomplete;
     }
 
-    // Step 1: Approve the sync folder for targetDeviceId before mutating local identity.
+    if (!await source.unchanged()) return incomplete;
     const approve = await sendNativeCommand({ cmd: "sync_set_folder", deviceId: targetDeviceId, path: syncDir });
-    if (!approve?.ok) {
-      return { ok: false, migrated: 0, error: approve?.error ?? "Failed to approve sync folder for target device." };
+    if (!approve?.ok || approve.syncDir !== syncDir) {
+      return { ok: false, migrated, error: approve?.error ?? "Failed to approve sync folder for target device." };
     }
-
-    // Step 2: Switch local identity to targetDeviceId.
-    const preferredName = targetMeta?.deviceName || (targetIndexRead.status === "ok" ? targetIndexRead.value.deviceName : undefined);
-    const nextIdentity = await replaceDeviceIdentity(targetDeviceId, preferredName);
-
-    // Step 3: Merge temporary snapshots into targetDeviceId's index (oldest first).
-    const existingTargetIds = new Set(
-      targetIndexRead.status === "ok" ? targetIndexRead.value.snapshots.map((s) => s.id) : [],
-    );
-    const ordered = Array.from(toMigrate.values()).sort((a, b) => a.capturedAt - b.capturedAt);
-    let migrated = 0;
-    let allMigrated = allReadable;
-    for (const snap of ordered) {
-      if (existingTargetIds.has(snap.id)) continue;
-      const ok = await pushSnapshotUnlocked(
-        syncDir,
-        nextIdentity,
-        { ...snap, deviceId: nextIdentity.deviceId, deviceName: nextIdentity.deviceName },
-        now,
-      );
-      if (ok) {
-        migrated++;
-      } else {
-        allMigrated = false;
-      }
+    if (!await writeDeviceMeta(syncDir, nextIdentity, now)) {
+      return { ok: false, migrated, error: "Could not save the device name and sync time. Try again." };
     }
-
-    await writeDeviceMeta(syncDir, nextIdentity, now);
-
-    // Step 4: Remove the temporary device folder only when every temporary snapshot migrated cleanly.
-    let cleanedOldFolder = false;
-    if (allMigrated) {
-      cleanedOldFolder = await syncDeleteDeviceFolder(syncDir, nextIdentity.deviceId, oldDeviceId);
-      await sendNativeCommand({ cmd: "sync_set_folder", deviceId: oldDeviceId, path: null });
-      await setPendingSnapshotDeletesForDir(syncDir, []);
-      await setPendingPrunePaths(syncDir, []);
-    }
+    await saveDeviceIdentity(nextIdentity);
+    const cleanedOldFolder = await syncDeleteDeviceFolder(syncDir, nextIdentity.deviceId, oldDeviceId);
+    await sendNativeCommand({ cmd: "sync_set_folder", deviceId: oldDeviceId, path: null });
+    await setPendingPrunePaths(syncDir, []);
 
     return { ok: true, migrated, identity: nextIdentity, cleanedOldFolder };
   });
@@ -875,8 +1001,13 @@ export async function findDeviceSnapshotEntry(
 
   // The index and the snapshot parts can arrive independently in a cloud folder.
   const paths = await listSnapshotPaths(syncDir, deviceId);
-  if (paths) return candidates.find(entry => hasListedFiles(entry, paths));
   for (const entry of candidates) {
+    if ((!paths || paths.has(deletionPath(deviceId, entry.id))) &&
+        await readDeletion(syncDir, deviceId, deviceId, entry.id) === "deleted") continue;
+    if (paths) {
+      if (hasListedFiles(entry, paths)) return entry;
+      continue;
+    }
     const saved = await readSnapshotFiles(syncDir, deviceId, entry.relPath);
     if (saved?.id === entry.id && saved.tabCount === entry.tabCount) return entry;
   }
@@ -893,12 +1024,13 @@ export async function readSyncedSnapshot(relPath: string): Promise<SessionSnapsh
   if (indexRead.status !== "ok") return null;
   const entry = indexRead.value.snapshots.find((s) => s.relPath === relPath);
   if (!entry || entry.tabCount > MAX_RESTORE_TABS || !isValidPartCount(entry.partCount)) return null;
+  if (await readDeletion(syncDir, deviceId, ownerId, entry.id) === "deleted") return null;
   const snapshot = await readSnapshotFiles(syncDir, deviceId, relPath);
   if (!snapshot || entry.id !== snapshot.id || entry.tabCount !== snapshot.tabCount) return null;
   return snapshot;
 }
 
-async function readSnapshotFiles(syncDir: string, deviceId: string, relPath: string): Promise<SessionSnapshot | null> {
+async function readSnapshotFiles(syncDir: string, deviceId: string, relPath: string): Promise<SyncedSnapshotEnvelope | null> {
   const primary = await syncReadJson<SyncedSnapshotEnvelope>(syncDir, deviceId, relPath);
   if (!primary || !Array.isArray(primary.tabs)) return null;
   if (!isValidPartCount(primary.partCount)) return null;

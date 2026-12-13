@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { chromium, type BrowserContext } from "playwright-core";
 import type { StatusPayload } from "../src/shared/types.ts";
+import type { UploadState } from "../src/background/upload-observer.ts";
 
 const pendingReleases = new Map<string, () => void>();
 
@@ -11,6 +12,10 @@ const server = Bun.serve({
   port: 0,
   async fetch(req) {
     const url = new URL(req.url);
+    if (url.pathname === "/private") {
+      return new Response('<script>fetch("/hold/private", {method:"PUT", body:new Uint8Array(80000)})</script>',
+        { headers: { "content-type": "text/html" } });
+    }
     if (url.pathname === "/uploader" || url.pathname === "/chat") {
       return new Response(
         `<!doctype html>
@@ -205,6 +210,9 @@ try {
       },
     }),
   );
+  const details = await context.newPage();
+  await details.goto("chrome://extensions/?id=" + new URL(setup.url()).host);
+  await details.locator("#allow-incognito").click();
   await context.close();
   await writeFile(manifestPath, original);
 
@@ -264,11 +272,25 @@ try {
 
   // 2. Enable protectActiveUploads: hidden file input upload protects the tab and blocks discard.
   await setProtectUploads(true);
+  assert.equal(await options.evaluate(() => chrome.extension.isAllowedIncognitoAccess()), true);
+  const privateWindow = await options.evaluate(url => chrome.windows.create({ incognito: true, url }), baseUrl + "/private");
+  const privateId = privateWindow.tabs?.[0]?.id;
+  assert.ok(privateWindow.incognito && privateId !== undefined);
+  await waitHeld("private");
+  const checkPrivateState = async () => {
+    const stored = await options.evaluate(() => chrome.storage.session.get("tabCurb.activeUploads"));
+    const state: UploadState | undefined = stored["tabCurb.activeUploads"];
+    assert.ok(state, "the normal upload should create session state");
+    assert.ok(Object.values(state.inFlight).every(entry => entry.tabId !== privateId));
+    assert.equal(state.cooldownUntilByTabId[privateId], undefined);
+  };
   await uploader.evaluate(() => {
     void (window as unknown as { startFileUpload(id: string): Promise<unknown> }).startFileUpload("file-1");
   });
   await waitHeld("file-1");
   const duringFile = await waitUploadState(uploaderUrl, true, "hidden file FormData upload should be detected");
+  await checkPrivateState();
+  release("private");
   assert.equal(duringFile.protectedReason, "Upload");
   assert.equal(duringFile.canSleep, false);
   assert.deepEqual(
@@ -280,6 +302,8 @@ try {
   release("file-1");
   await Bun.sleep(150);
   const afterComplete = await getTab(uploaderUrl);
+  await checkPrivateState();
+  await options.evaluate(id => chrome.windows.remove(id), privateWindow.id!);
   assert.equal(afterComplete.hasActiveUpload, true, "completed upload should stay protected during chunk cooldown");
 
   // 3. Aborted PUT Blob chunk and 500-failing PUT clear protection immediately (no cooldown on error/abort).

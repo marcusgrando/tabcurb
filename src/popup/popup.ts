@@ -77,11 +77,11 @@ function buildServicesSummary(bd: ChromeMemoryBreakdown): string | null {
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
-function formatTopSizes(sizes: number[], limit = 3): string | null {
+function formatTopSizes(sizes: number[], total = sizes.length): string | null {
   const positive = sizes.filter((bytes) => Number.isFinite(bytes) && bytes > 0);
   if (positive.length === 0) return null;
-  const shown = positive.slice(0, limit).map((bytes) => formatTabMemory(bytes));
-  const extra = positive.length - shown.length;
+  const shown = positive.slice(0, 3).map((bytes) => formatTabMemory(bytes));
+  const extra = total - shown.length;
   return extra > 0 ? `${shown.join(", ")}, +${extra}` : shown.join(", ");
 }
 
@@ -277,7 +277,7 @@ function renderMemoryBreakdown(memory: MemorySnapshot, bd: ChromeMemoryBreakdown
   const extHelpersText = formatExtensionHelpers(bd.extensionHelpers);
   if (extHelpersText) subDetails.push({ label: "Ext. helpers:", value: extHelpersText });
   if (servicesSummary) subDetails.push({ label: "Services:", value: servicesSummary });
-  const otherProcsText = formatTopSizes(bd.otherRendererProcessBytes);
+  const otherProcsText = formatTopSizes(bd.otherRendererProcessBytes, bd.otherRenderersCount);
   if (otherProcsText) subDetails.push({ label: "Other renderers:", value: otherProcsText });
 
   const hintStack = document.createElement("div");

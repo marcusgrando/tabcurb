@@ -1241,6 +1241,13 @@ function buildSnapshotItemEl(
   meta.textContent = ` · ${formatSnapshotTime(snap.capturedAt)}${devicePart}`;
   info.append(count, meta);
 
+  if (snap.complete === false && snap.trigger !== "window_closed") {
+    const badge = document.createElement("span");
+    badge.className = "snapshot-badge";
+    badge.textContent = "partial";
+    info.appendChild(badge);
+  }
+
   if (snap.trigger === "manual") {
     const badge = document.createElement("span");
     badge.className = "snapshot-badge manual";
@@ -1283,7 +1290,8 @@ function buildSnapshotItemEl(
     tabsBtn.textContent = "Hide tabs";
     tabsBtn.setAttribute("aria-expanded", "true");
 
-    const cached = options.detailsCache.get(snap.id);
+    const key = snap.relPath ?? snap.id;
+    const cached = options.detailsCache.get(key);
     if (cached) {
       renderSnapshotTabsPanel(tabsPanel, cached);
       return;
@@ -1295,7 +1303,7 @@ function buildSnapshotItemEl(
       relPath: snap.relPath,
     })) as { ok?: boolean; snapshot?: SessionSnapshot; error?: string };
     if (res?.ok && res.snapshot) {
-      options.detailsCache.set(snap.id, res.snapshot);
+      options.detailsCache.set(key, res.snapshot);
       renderSnapshotTabsPanel(tabsPanel, res.snapshot);
     } else {
       tabsPanel.textContent = res?.error ?? "Could not load tabs for this snapshot.";
@@ -2123,7 +2131,9 @@ btnSaveSnapshot.addEventListener("click", async () => {
   };
   if (res?.ok && res.snapshot) {
     snapshotLabelInput.value = "";
-    snapshotStatus.textContent = `Saved snapshot (${res.snapshot.tabCount} tabs).`;
+    snapshotStatus.textContent = res.snapshot.complete
+      ? `Saved snapshot (${res.snapshot.tabCount} tabs).`
+      : `Saved a partial snapshot (${res.snapshot.tabCount} tabs). Some URLs were too long.`;
     snapshotStatus.className = "status-text ok";
   } else {
     snapshotStatus.textContent = res?.error ?? "No http(s) tabs open to snapshot.";

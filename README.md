@@ -82,7 +82,7 @@ A Chrome extension cannot read Chrome's own memory, so TabCurb reacts to how muc
 
 Each check still puts at most two tabs to sleep. When other apps hold the memory, sleeping tabs may not help, so after four tabs sleep without freeing memory TabCurb waits until the pressure ends. Tabs still sleep on Chrome startup.
 
-TabCurb protects active, audible, pinned, kept, and allowlisted tabs by default. With Weighted Eviction page access and form protection enabled, the palette shows `Form` after an observed edit. A title or filter filled in by the page leaves the tab eligible for sleep. Protection clears when the field returns to its value before the edit, whether you undo the change or the app empties the field after sending, as chat and e-mail apps do. An app that saves silently or replaces the edited field can keep the tab protected until reload.
+TabCurb protects active, audible, pinned, kept, and allowlisted tabs by default. With Weighted Eviction page access and form protection enabled, the palette shows `Form` after an observed edit. A title or filter filled in by the page leaves the tab eligible for sleep. Protection clears when the field returns to its value before the edit, whether you undo the change or the app empties the field after sending, as chat and e-mail apps do. If an app intercepts a submission, TabCurb keeps the draft protected even if the save fails. A silent save can leave the tab protected until the field is cleared, removed or reloaded.
 
 ## Optional Capabilities
 
@@ -90,6 +90,12 @@ TabCurb protects active, audible, pinned, kept, and allowlisted tabs by default.
 - **Weighted Eviction & Page Protections:** In **Settings** -> **Memory**, toggle **Sleep heaviest tabs first (Weighted Eviction)** to discard heavier tabs first at the size threshold (default `100%`) using exact per-tab OS memory from the Local Companion, or fallback page heuristics (JS heap, DOM size, and media elements) when the companion is not installed. Optional page access under **Settings** -> **Protections** also protects unsaved form edits, active screen sharing, and Picture-in-Picture, and revokes automatically when turned off.
 - **Active upload detection (off by default):** In **Settings** -> **Protections**, toggle **Protect tabs with active uploads** to pause sleeping while a tab has an active HTTP upload (`POST`/`PUT`/`PATCH` file, multipart, binary, or chunked transfer) and during brief 20-second gaps between chunks. The palette shows `Upload` while protected. Turning it off revokes `webRequest` access automatically. Off by default because Chrome's `webRequest` filter cannot restrict by HTTP method and wakes the extension on background XHR/fetch traffic. Uploads sent from Service Workers, WebSockets, or WebRTC cannot be detected automatically (use `Keep` or **Protected sites** for those).
 - **Folder Sync & Session Snapshots:** Choose any local or cloud-synced directory (iCloud Drive, Google Drive, OneDrive, Dropbox, Syncthing) in **Settings** -> **Folder Sync** to sync session snapshots (`snapshots/`, `index.json`, `index-parts/`) and settings (`config-v2.json`). The budget type and the fixed GB budget stay on each computer. Session snapshots (automatic periodic captures, window-close recovery, pre-restore safety snapshots, and manual saves) are active only when Folder Sync is configured. The automatic snapshot interval is configurable from `1` to `1440` minutes (default `5` minutes). Your device name defaults to and follows the computer's hostname automatically, and can be overridden in Settings.
+
+### Backup limits and remote deletion
+
+TabCurb saves up to 2,000 tabs per snapshot. If more tabs qualify, it skips the capture and keeps your previous backups. URLs longer than 4,096 characters are omitted. The list marks a snapshot as **partial** when it omits those URLs or runs out of local storage.
+
+Update TabCurb on every device before deleting snapshots remotely. Each remote deletion leaves a small file containing only the snapshot ID in the original device’s folder. Older versions can upload the deleted snapshot again. Give write access to the folder only to people you trust with your backups.
 
 ## Shortcuts
 

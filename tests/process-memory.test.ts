@@ -322,6 +322,12 @@ describe("measureTabProcessMemory and mergeProcessMemorySamples", () => {
       otherRendererProcessBytes: [95 * MiB, 55 * MiB],
     });
 
+    const many = computeChromeMemoryBreakdown({ ...raw, renderersCount: 80, renderersBytes: 3240 * MiB },
+      new Map(), 0, { renderers: Object.fromEntries(Array.from({ length: 80 }, (_, i) => [i, (i + 1) * MiB])) });
+    expect(many.otherRenderersCount).toBe(80);
+    expect(many.otherRendererProcessBytes).toHaveLength(64);
+    expect(many.otherRendererProcessBytes[0]).toBe(80 * MiB);
+
     // Windows PrivateUsage can occasionally exceed WorkingSet; tabsBytes and incognitoBytes must clamp so otherBytes never goes negative.
     const overAttributed = new Map([
       [1, { processMemoryBytes: 2100 * MiB, reclaimableProcessBytes: 2100 * MiB, sharedProcessTabs: 1, sharedProcessTotalBytes: 2100 * MiB, pinnedByProtectedPeer: false }],

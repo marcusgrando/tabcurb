@@ -390,6 +390,26 @@ interface PendingBodyEntry {
 }
 
 const enqueue = createAsyncQueue();
+// webRequest events carry a tab ID but no Incognito flag. Only tabs confirmed
+// by the tabs API may contribute request metadata or consume upload slots.
+const regularTabs = new Set<number>();
+let initializing: Promise<void> | undefined;
+
+export function registerUploadTab(tab: chrome.tabs.Tab): void {
+  if (observerEnabled !== false && !tab.incognito && tab.id !== undefined) regularTabs.add(tab.id);
+}
+
+function regularTabListener<T extends { tabId: number }>(handle: (details: T) => void) {
+  return (details: T) => {
+    if (details.tabId < 0 || observerEnabled === false) return;
+    const dispatch = () => {
+      if (regularTabs.has(details.tabId)) handle(details);
+    };
+    if (initializing) void initializing.then(dispatch);
+    else dispatch();
+  };
+}
+
 let listenersAttached = false;
 let observerEnabled: boolean | null = null;
 let pendingReconciles = 0;
@@ -589,8 +609,7 @@ function isSuccessOrResumeStatus(statusCode?: number): boolean {
   return typeof statusCode === "number" && statusCode >= 200 && statusCode < 400;
 }
 
-function onBeforeRequest(details: chrome.webRequest.WebRequestBodyDetails): void {
-  if (observerEnabled === false || details.tabId < 0) return;
+const onBeforeRequest = regularTabListener((details: chrome.webRequest.WebRequestBodyDetails) => {
   const upperMethod = details.method.toUpperCase();
   if (!BODY_METHODS.has(upperMethod)) return;
   const body = inspectUploadRequestBody(upperMethod, details.requestBody);
@@ -611,13 +630,9 @@ function onBeforeRequest(details: chrome.webRequest.WebRequestBodyDetails): void
     pendingBodies.delete(oldest);
   }
   pendingBodies.set(details.requestId, { tabId: details.tabId, body, seenAt: now });
-}
+});
 
-function onBeforeSendHeaders(details: chrome.webRequest.WebRequestHeadersDetails): void {
-  if (observerEnabled === false || details.tabId < 0) {
-    pendingBodies.delete(details.requestId);
-    return;
-  }
+const onBeforeSendHeaders = regularTabListener((details: chrome.webRequest.WebRequestHeadersDetails) => {
   const upperMethod = details.method.toUpperCase();
   if (!UPLOAD_METHODS.has(upperMethod)) return;
   if (knownInFlight.has(details.requestId)) return;
@@ -625,22 +640,19 @@ function onBeforeSendHeaders(details: chrome.webRequest.WebRequestHeadersDetails
   if (isUploadRequest(upperMethod, pending?.body, details.requestHeaders)) {
     trackUploadStart(details.requestId, details.tabId);
   }
-}
+});
 
-function onResponseStarted(details: chrome.webRequest.WebResponseCacheDetails): void {
+const onResponseStarted = regularTabListener((details: chrome.webRequest.WebResponseCacheDetails) => {
   pendingBodies.delete(details.requestId);
   trackUploadFinish(details.requestId, isSuccessOrResumeStatus(details.statusCode));
-}
+});
 
-function onCompleted(details: chrome.webRequest.WebResponseCacheDetails): void {
-  pendingBodies.delete(details.requestId);
-  trackUploadFinish(details.requestId, isSuccessOrResumeStatus(details.statusCode));
-}
+const onCompleted = onResponseStarted;
 
-function onErrorOccurred(details: chrome.webRequest.WebResponseErrorDetails): void {
+const onErrorOccurred = regularTabListener((details: chrome.webRequest.WebResponseErrorDetails) => {
   pendingBodies.delete(details.requestId);
   trackUploadFinish(details.requestId, false);
-}
+});
 
 function attachListeners(): void {
   if (!chrome.webRequest?.onBeforeRequest) return;
@@ -683,7 +695,7 @@ export function bootstrapUploadObserver(): void {
     return;
   }
   attachListeners();
-  void reconcileUploadObserver();
+  initializing = reconcileUploadObserver().finally(() => { initializing = undefined; });
 }
 
 export function reconcileUploadObserver(): Promise<void> {
@@ -699,17 +711,14 @@ export function reconcileUploadObserver(): Promise<void> {
         const loaded = await loadState(now);
         const openTabs = await chrome.tabs.query({}).catch(() => null);
         if (openTabs) {
-          const openIds = new Set(
-            openTabs
-              .filter((t) => !t.incognito)
-              .map((t) => t.id)
-              .filter((id): id is number => typeof id === "number" && Number.isFinite(id)),
-          );
-          const pruned = pruneUploadState(loaded, now, openIds);
+          regularTabs.clear();
+          for (const tab of openTabs) registerUploadTab(tab);
+          const pruned = pruneUploadState(loaded, now, regularTabs);
           if (pruned !== loaded) await saveState(pruned, loaded);
         }
       } else {
         detachListeners();
+        regularTabs.clear();
         cachedState = createEmptyUploadState();
         knownInFlight.clear();
         knownCooldownUntil.clear();
@@ -760,6 +769,7 @@ export async function checkTabHasActiveUpload(tabId: number, now = Date.now()): 
 }
 
 export function forgetTabUploads(tabId: number): Promise<void> {
+  regularTabs.delete(tabId);
   if (observerEnabled === false && pendingReconciles === 0) return Promise.resolve();
   for (const [requestId, entry] of knownInFlight.entries()) {
     if (entry.tabId === tabId) knownInFlight.delete(requestId);
@@ -781,6 +791,7 @@ export function forgetTabUploads(tabId: number): Promise<void> {
 }
 
 export function migrateTabUploads(oldTabId: number, newTabId: number): Promise<void> {
+  if (regularTabs.delete(oldTabId)) regularTabs.add(newTabId);
   if ((observerEnabled === false && pendingReconciles === 0) || oldTabId === newTabId) return Promise.resolve();
   for (const [requestId, entry] of knownInFlight.entries()) {
     if (entry.tabId === oldTabId) knownInFlight.set(requestId, { ...entry, tabId: newTabId });

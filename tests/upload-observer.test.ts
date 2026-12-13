@@ -402,6 +402,7 @@ describe("upload state machine", () => {
       // an entry from the fullest tab and persists both the eviction and tab 99's upload.
       const openTabs = [{ id: 70 }, { id: 71 }, { id: 72 }, { id: 73 }, { id: 74 }, { id: 75 }, { id: 76 }, { id: 77 }, { id: 99 }];
       Object.assign(chrome.tabs, { query: async () => openTabs });
+      await reconcileUploadObserver();
       for (let tabId = 71; tabId <= 77; tabId++) {
         for (let i = 0; i < MAX_TRACKED_UPLOADS_PER_TAB; i++) {
           onBeforeRequest!({

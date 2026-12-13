@@ -33,14 +33,27 @@ grep -Eq 'requirement|signature|Developer ID' "$release/install.log" || { cat "$
 test "$(cat "$legacy")" = legacy
 test ! -e "$bundle"
 
-# The fixture has no Developer ID. Exercise the successful path with a test trust provider.
+# Simulate the Developer ID separately so a valid signature alone cannot pass installation.
 cat > "$release/tools/codesign" <<'TRUST'
 #!/bin/bash
 set -eu
 [[ "$*" == *com.tabcurb.host* && "$*" == *MY427949GW* ]] || exit 1
+if [[ "$*" == *" and notarized"* && "${TEST_NOTARIZED:-0}" == 0 ]]; then
+  exec /usr/bin/codesign --verify --deep --strict -R='notarized' "${!#}"
+fi
 /usr/bin/codesign --verify --deep --strict "${!#}"
 TRUST
 chmod +x "$release/tools/codesign"
+if TEST_NOTARIZED=0 bash native-host/install.sh "$id" > "$release/install.log" 2>&1; then
+  echo "Accepted a signed app without notarization" >&2
+  exit 1
+fi
+grep -q 'failed Developer ID or notarization verification' "$release/install.log"
+test "$(cat "$legacy")" = legacy
+test ! -e "$bundle"
+jq -e '.allowed_origins == ["chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/"]' "$manifest" >/dev/null
+
+export TEST_NOTARIZED=1
 bash native-host/install.sh "$id"
 test "$("$exe" --version)" = "tabcurb-host $version"
 test "$(cat "$app_dir/host.json")" = keep

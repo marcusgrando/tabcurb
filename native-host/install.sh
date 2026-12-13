@@ -267,7 +267,8 @@ json_escape() {
 
 install_mac_app() {
   local asset=TabCurb-macos.zip candidate="$TMP_DIR/TabCurb.app" app="$APP_DIR/TabCurb.app"
-  local requirement='anchor apple generic and identifier "com.tabcurb.host" and certificate leaf[subject.OU] = "MY427949GW" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+  # --check-notarization alone can succeed without a ticket. Require it before running either copy.
+  local requirement='anchor apple generic and identifier "com.tabcurb.host" and certificate leaf[subject.OU] = "MY427949GW" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and notarized'
   curl -fsSL "$(release_url "$asset")" -o "$TMP_DIR/$asset"
   verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$asset" "$TMP_DIR/$asset"
   ditto -x -k "$TMP_DIR/$asset" "$TMP_DIR"

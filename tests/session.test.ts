@@ -76,6 +76,9 @@ describe("session snapshots and recovery", () => {
           openChromeTabs.push(tab);
           return tab;
         },
+        update: async (id: number, props: chrome.tabs.UpdateProperties) => {
+          Object.assign(createdTabs.find(tab => tab.id === id)!, props);
+        },
         discard: async () => {},
         group: async (opts: { tabIds: number[] }) => {
           groupedCalls.push({ tabIds: opts.tabIds });
@@ -124,6 +127,23 @@ describe("session snapshots and recovery", () => {
     expect(await findRecoverableSnapshot(tabs, stored, t0 + SNAPSHOT_INTERVAL_MS * 2)).toBeNull();
   });
 
+  test("manual saves without Folder Sync survive rotation and restore locally", async () => {
+    storageData["tabCurb.folderSyncOptedIn"] = false;
+    for (let id = 1; id <= MAX_SNAPSHOTS + 1; id++) {
+      const snapshot = await captureSessionSnapshot([makeTab(id)], {
+        force: true, trigger: "manual", now: 1_700_000_000_000 + id,
+      });
+      expect(snapshot?.tabCount).toBe(1);
+    }
+    const saved = await loadSnapshots();
+    expect(saved).toHaveLength(MAX_SNAPSHOTS + 1);
+    const oldest = saved.at(-1)!;
+    expect(oldest.tabs[0]?.url).toBe(makeTab(1).url);
+    expect((await restoreSessionSnapshot(oldest.id, { targetWindowId: 1 })).restored).toBe(1);
+    expect(createdTabs[0]?.url).toBe(makeTab(1).url);
+    expect(await loadSnapshots()).toEqual(saved);
+  });
+
   test("caps retained snapshots at MAX_SNAPSHOTS", async () => {
     const t0 = 1_700_000_000_000;
     for (let i = 0; i < MAX_SNAPSHOTS + 3; i++) {
@@ -156,6 +176,7 @@ describe("session snapshots and recovery", () => {
 
     const keptIds = await loadKeptTabIds();
     expect(keptIds.has(createdTabs[0]!.id)).toBe(true);
+    expect(createdTabs[0]).toMatchObject({ autoDiscardable: false });
     expect(keptIds.has(createdTabs[1]!.id)).toBe(false);
 
     expect(groupedCalls).toHaveLength(1);
@@ -269,6 +290,25 @@ describe("session snapshots and recovery", () => {
     const recovery = await findRecoverableSnapshot([], await loadSnapshots());
     expect(recovery?.id).toBe(latest!.id);
     expect(recovery?.tabCount).toBe(latest!.tabCount);
+  });
+
+  test("closing one restored tab does not cancel Keep on other tabs", async () => {
+    const snap = await captureSessionSnapshot([1, 2].map(id => makeTab(id, { kept: true })), {
+      force: true, now: 1_700_000_000_000,
+    });
+    Object.assign(chrome.tabs, {
+      update: async (id: number, props: chrome.tabs.UpdateProperties) => {
+        if (id === 100) throw new Error("No tab with id 100");
+        Object.assign(createdTabs.find(tab => tab.id === id)!, props);
+      },
+      get: async (id: number) => {
+        if (id === 100) throw new Error("No tab with id 100");
+        return createdTabs.find(tab => tab.id === id);
+      },
+    });
+    await restoreSessionSnapshot(snap!.id, { targetWindowId: 1 });
+    expect(createdTabs[1]).toMatchObject({ autoDiscardable: false });
+    expect(await loadKeptTabIds()).toContain(101);
   });
 
   test("pre-restore capture preserves kept tabs", async () => {

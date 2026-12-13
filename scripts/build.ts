@@ -37,6 +37,7 @@ const staticFiles: Array<[string, string]> = [
   ["src/shared/ui.css", "ui.css"],
   ["assets/ui.svg", "ui.svg"],
   ["src/popup/popup.html", "popup.html"],
+  ["src/popup/popup.html", "sidepanel.html"],
   ["src/popup/popup.css", "popup.css"],
   ["src/options/options.html", "options.html"],
   ["src/options/options.css", "options.css"],

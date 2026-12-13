@@ -57,6 +57,139 @@ async function worker() {
   return { listeners, tabs, localData, sessionData, accessLevels, trustedSender, restore: () => Object.assign(globalThis, { chrome: previous }) };
 }
 
+test("Keep protects the active tab in Chrome and leaves outside protections intact", async () => {
+  const { listeners, tabs, trustedSender, restore } = await worker();
+  const target = Object.assign(tabs[0]!, { active: true, autoDiscardable: true });
+  const setKeep = (kept: boolean) => new Promise(resolve =>
+    listeners.message!({ type: "set_keep_tab", tabId: 1, kept }, trustedSender, resolve));
+  try {
+    Object.assign(chrome.tabs, {
+      get: async () => target,
+      update: async (id: number, change: chrome.tabs.UpdateProperties) => Object.assign(target, change),
+    });
+    expect(await setKeep(true)).toMatchObject({ ok: true, kept: true });
+    expect(target.autoDiscardable).toBe(false);
+    expect(await setKeep(true)).toMatchObject({ kept: true });
+    expect(await setKeep(false)).toMatchObject({ kept: false });
+    expect(target.autoDiscardable).toBe(true);
+    target.autoDiscardable = false;
+    expect(await setKeep(true)).toMatchObject({ ok: false });
+    await setKeep(false);
+    expect(target.autoDiscardable).toBe(false);
+  } finally {
+    restore();
+  }
+});
+
+test("split panes stay visible during memory pressure without page access", async () => {
+  const { listeners, tabs, localData, trustedSender, restore } = await worker();
+  const discarded: number[] = [];
+  try {
+    localData["tabCurb.folderSyncOptedIn"] = false;
+    Object.assign(tabs[0]!, { active: true, splitViewId: 0 });
+    Object.assign(tabs[1]!, { splitViewId: 0 });
+    Object.assign(tabs[2]!, { splitViewId: 1 });
+    Object.assign(chrome.permissions, { contains: async (p: chrome.permissions.Permissions) => p.permissions?.includes("nativeMessaging") });
+    Object.assign(chrome.runtime, {
+      sendNativeMessage: async () => ({ ok: true, chromeBytes: 100, systemTotalBytes: 200, systemAvailableBytes: 50 }),
+    });
+    Object.assign(chrome.tabs, {
+      query: async () => tabs, get: async (id: number) => tabs[id - 1],
+      discard: async (id: number) => discarded.push(id),
+    });
+    await listeners.alarm!({ name: "tabCurb.sweep" });
+    expect(discarded).toEqual([3]);
+    expect(await new Promise(resolve => listeners.message!({ type: "discard_tab", tabId: 2 }, trustedSender, resolve))).toEqual({ ok: false });
+    expect(discarded).toEqual([3]);
+  } finally {
+    restore();
+  }
+});
+
+test("manual Sleep still works on a selected tab in another window when active protection is off", async () => {
+  const { listeners, tabs, localData, trustedSender, restore } = await worker();
+  try {
+    localData["tabCurb.config"] = { protectActive: false };
+    tabs[0]!.active = true;
+    tabs[0]!.windowId = 9;
+    Object.assign(chrome.windows, { get: async (id: number) => ({ id, focused: id === 5 }) });
+    Object.assign(chrome.tabs, {
+      get: async () => tabs[0],
+      discard: async () => ({ ...tabs[0], discarded: true }),
+    });
+    const sleep = () => new Promise(resolve => listeners.message!({ type: "discard_tab", tabId: 1 }, trustedSender, resolve));
+    expect(await sleep()).toEqual({ ok: true });
+    tabs[0]!.windowId = 5;
+    expect(await sleep()).toEqual({ ok: false });
+  } finally {
+    restore();
+  }
+});
+
+test("Sleep others stays in one window, skips protected tabs and ignores the RAM budget", async () => {
+  const { listeners, tabs, localData, trustedSender, restore } = await worker();
+  const discarded: number[] = [];
+  try {
+    localData["tabCurb.config"] = { protectActive: false };
+    tabs[0]!.active = true;
+    tabs[1]!.windowId = 9;
+    for (let id = 4; id <= 10; id++) tabs.push({ ...tabs[2]!, id });
+    tabs[5]!.pinned = true;
+    Object.assign(tabs[6]!, { incognito: true });
+    tabs[7]!.audible = true;
+    Object.assign(tabs[0]!, { splitViewId: 7 });
+    Object.assign(tabs[8]!, { splitViewId: 7 });
+    Object.assign(chrome.permissions, { contains: async () => true });
+    Object.assign(chrome, { scripting: { executeScript: async ({ target }: { target: { tabId: number } }) =>
+      [{ frameId: 0, result: { hasUnsavedForm: target.tabId === 10, isVisible: false, hasPictureInPicture: false } }] } });
+    Object.assign(chrome.tabs, {
+      query: async () => tabs, get: async (id: number) => tabs[id - 1],
+      discard: async (id: number) => discarded.push(id),
+    });
+    const result = await new Promise(resolve => listeners.message!({ type: "sleep_others", windowId: 5 }, trustedSender, resolve));
+    expect(result).toMatchObject({ discarded: 3 });
+    expect(discarded).toEqual([3, 4, 5]);
+  } finally {
+    restore();
+  }
+});
+
+test("site protection uses the active host, preserves existing rules and rejects stale or private targets", async () => {
+  const { listeners, tabs, localData, trustedSender, restore } = await worker();
+  const protect = (host: string) => new Promise(resolve =>
+    listeners.message!({ type: "protect_site", tabId: 1, host }, trustedSender, resolve));
+  try {
+    localData["tabCurb.folderSyncOptedIn"] = false;
+    localData["tabCurb.config"] = { allowlist: ["saved.test"] };
+    tabs[0]!.active = true;
+    Object.assign(chrome.tabs, { get: async () => tabs[0] });
+    for (const host of ["*", "", "old.test/*", "new.test", "old.test\n*"]) {
+      expect(await protect(host)).toMatchObject({ ok: false });
+    }
+    expect(await protect("old.test")).toMatchObject({ ok: true });
+    expect(await protect("old.test")).toMatchObject({ ok: true });
+    expect(localData["tabCurb.config"]).toMatchObject({ allowlist: ["saved.test", "old.test"] });
+    Object.assign(tabs[0]!, { incognito: true });
+    expect(await protect("old.test")).toMatchObject({ ok: false });
+  } finally {
+    restore();
+  }
+});
+
+test("manual snapshots work without a folder and exclude private tabs", async () => {
+  const { listeners, tabs, localData, trustedSender, restore } = await worker();
+  try {
+    localData["tabCurb.folderSyncOptedIn"] = false;
+    Object.assign(tabs[1]!, { incognito: true });
+    Object.assign(chrome.tabs, { query: async () => tabs });
+    expect(await new Promise(resolve => listeners.message!({ type: "capture_snapshot_now" }, trustedSender, resolve)))
+      .toMatchObject({ ok: true, snapshot: { tabCount: 2 } });
+    expect(JSON.stringify(localData["tabCurb.sessionSnapshots"])).not.toContain(tabs[1]!.url);
+  } finally {
+    restore();
+  }
+});
+
 test("a cold worker captures the last navigation when its window closes", async () => {
   const { listeners, tabs, localData, sessionData, restore } = await worker();
   try {
@@ -192,7 +325,7 @@ test("an idle candidate used during form inspection stays open", async () => {
     });
     Object.assign(chrome.tabs, { query: async () => tabs, get: async (id: number) => tabs[id - 1],
       discard: async (id: number) => discarded.push(id) });
-    expect(await message({ type: "discard_idle_now" })).toEqual({ discarded: 0 });
+    await listeners.alarm!({ name: "tabCurb.sweep" });
     expect(discarded).toEqual([]);
   } finally {
     restore();
@@ -207,14 +340,14 @@ test("Keep acknowledged during restore survives the merge of restored tab IDs", 
     localData["tabCurb.folderSyncOptedIn"] = false;
     localData["tabCurb.sessionSnapshots"] = [{ id: "backup", capturedAt: 1, tabCount: 1,
       tabs: [{ url: "https://new.test/", title: "Recovered", pinned: false, kept: true, windowId: 5 }] }];
-    Object.assign(chrome.tabs, { query: async () => tabs, create: async () => ({ id: 100 }), get: async (id: number) => tabs[id-1] });
+    Object.assign(chrome.tabs, { query: async () => tabs, create: async () => ({ id: 100 }), update: async () => ({}), get: async (id: number) => tabs[id-1] });
     const get = chrome.storage.local.get.bind(chrome.storage.local);
     let reads = 0;
     let toggle: Promise<unknown> | undefined;
     Object.assign(chrome.storage.local, { get: async (k: string | string[]) => {
       const snapshot = await get(k);
       if (k === key && ++reads === 2) {
-        toggle = message({ type: "toggle_keep_tab", tabId: 2 });
+        toggle = message({ type: "set_keep_tab", tabId: 2, kept: true });
         await Bun.sleep(0);
       }
       return snapshot;
@@ -1369,12 +1502,12 @@ test("incognito tabs are measured in aggregate only and never listed, persisted,
     });
 
     // Over-budget automatic sweeps must never discard incognito tabs.
-    await message({ type: "discard_idle_now" });
+    await listeners.alarm!({ name: "tabCurb.sweep" });
     expect(discardedIds).not.toContain(901);
 
     // Manual tab mutations and form observer access must fail closed for incognito tabs.
     expect(await message({ type: "discard_tab", tabId: 901 })).toEqual({ ok: false });
-    expect(await message({ type: "toggle_keep_tab", tabId: 901 })).toEqual({ ok: false });
+    expect(await message({ type: "set_keep_tab", tabId: 901, kept: true })).toEqual({ ok: false });
     expect(await message({ type: "close_tab", tabId: 901 })).toEqual({ ok: false });
     expect(removedIds).not.toContain(901);
     const formAccess = await new Promise(resolve =>

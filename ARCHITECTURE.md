@@ -16,7 +16,7 @@ Every capability below has been validated against stable Chrome Manifest V3 APIs
 | Fast, low-memory Chrome startup | `chrome.runtime.onStartup` immediately discards non-protected background tabs (`startupSweep`, default `true`). Only profiles with page access and form protection enabled register an edit observer. | Feasible | Chrome controls the first ~100-300 ms before the service worker wakes. |
 | Protect active, audible, pinned, kept, unsaved-form, and allowlisted tabs | Filter `tab.active`, `tab.audible`, `tab.pinned`, kept state, unsaved form edits, and user domain allowlist before discard. | Feasible | `tabId` resets on browser restart, so `lastActiveAt` is persisted in `chrome.storage.local` and reconciled by URL on startup. |
 | Fast open-tabs palette | `chrome.commands` (`Alt+Shift+K`) opens the TabCurb open-tabs palette focused on search. | Feasible | None. |
-| Conflict-free session snapshots | Gated on optional Folder Sync via the local companion (`com.tabcurb.host`). Captures windows, tab order, pinned/kept state, and tab groups. | Feasible | Requires installing the optional native host and selecting a sync folder. |
+| Session snapshots | Manual saves use profile storage. Folder Sync copies snapshots to the chosen directory via the Local Companion (`com.tabcurb.host`). | Feasible | Automatic capture and folder access require the Companion. |
 
 ## Tab Lifecycle
 
@@ -82,7 +82,7 @@ When memory reaches the size threshold (default `100%` of budget) or when openin
 
 With `protectUnsavedForms` enabled and Weighted Eviction page access granted, Chrome loads an isolated content script at `document_start` in each accessible frame. Enabling protection also attaches it to loaded tabs. A frame asks the worker for access on its first trusted `focusin` or `beforeinput` on an eligible field, and again on the first one after Chrome restores the document from the back/forward cache. Loading a page sends no messages. The observer stops if access is denied, and it cannot reconstruct edits made before it starts.
 
-Trusted edit events on visible text inputs, textareas and editable HTML count on every site. Native selections, toggles and other non-text inputs require a form owner. Search landmarks, navigation, toolbar, autocomplete/search controls and password fields are excluded. Before a field's first edit, the observer records a local fingerprint or selection. Rich-text `contenteditable` fields fingerprint normalized visible text (excluding placeholder nodes and zero-width characters) plus embedded media instead of raw `innerHTML` so ProseMirror, TipTap, Lexical and Slate empty-state markup changes do not stick. A keystroke only marks the field as edited. Reading the flag compares each connected, interactive edited field with its recording and drops disconnected or reverted ones. Only a trusted, valid form submission that the page lets the browser complete resets the baseline. If the page cancels submission to save asynchronously, the observer cannot tell whether the save succeeded. It keeps protecting the draft until the field reverts, disappears or the document reloads. Controls that become disabled, read-only, inert, or hidden from assistive tech pause protection until re-enabled. Not latching removed elements forever, because SPAs routinely unmount edited controls on send, save, cancel, or route change. Manual **Sleep** in the palette remains available on `Form` tabs while automatic sweeps keep them protected.
+Trusted edit events on visible text inputs, textareas and editable HTML count on every site. Native selections, toggles and other non-text inputs require a form owner. Search landmarks, navigation, toolbar, autocomplete/search controls and password fields are excluded. Before a field's first edit, the observer records a local fingerprint or selection. Rich-text `contenteditable` fields fingerprint normalized visible text (excluding placeholder nodes and zero-width characters) plus embedded media instead of raw `innerHTML` so ProseMirror, TipTap, Lexical and Slate empty-state markup changes do not stick. A keystroke only marks the field as edited. Reading the flag compares each connected, interactive edited field with its recording and drops disconnected or reverted ones. Only a trusted, valid form submission that the page lets the browser complete resets the baseline. If the page cancels submission to save asynchronously, the observer cannot tell whether the save succeeded. It keeps protecting the draft until the field reverts, disappears or the document reloads. Controls that become disabled, read-only, inert, or hidden from assistive tech pause protection until re-enabled. Not latching removed elements forever, because SPAs routinely unmount edited controls on send, save, cancel, or route change. Manual **Sleep** asks for confirmation on a detected draft. The worker checks the live page and accepts confirmation only for the same tab ID and URL. Automatic and bulk actions always respect the draft.
 
 The palette and eviction planner read each frame's edit flag independently of the two-minute weight cache. A failed read can reuse the last positive result until the sample expires. The final discard check reads the live document again. Only the boolean crosses from a frame to the worker.
 
@@ -97,10 +97,10 @@ In-flight upload entries stay protected until response streaming starts (`onResp
 ### Protections
 
 A tab is never discarded if any enabled protection matches:
-- `tab.active` (active tab in any window, or a companion pane visible in Split View)
+- The active tab in each window and its visible split partner. TabCurb matches a nonnegative `splitViewId` within the same window and checks the active pane again before discarding. This works without page access.
 - `tab.audible` (currently playing audio)
 - `tab.pinned` (pinned tab)
-- `tab.kept` (explicitly kept by the user in the palette)
+- **Keep** records the tab ID and sets Chrome’s [`autoDiscardable`](https://developer.chrome.com/docs/extensions/reference/api/tabs#property-Tab-autoDiscardable) to false. Releasing a hold restores automatic discard. TabCurb leaves existing browser protections alone and reapplies Keep when restoring a saved session.
 - `tab.autoDiscardable === false` (tabs explicitly marked non-auto-discardable by Chrome or another extension)
 - Screen-shared / mirrored background tabs (`!tab.active` while the top frame still reports `document.visibilityState === "visible"`, when page access is enabled). Not `chrome.tabCapture.getCapturedTabs()`, because it only reports extension-initiated captures, not web `getDisplayMedia()`.
 - Picture-in-Picture tabs (`document.pictureInPictureElement` or `window.documentPictureInPicture.window`, when page access is enabled)
@@ -110,6 +110,8 @@ A tab is never discarded if any enabled protection matches:
 - Loading tabs (`tab.status === "loading"`) during regular sweeps and manual actions
 - Internal browser pages (`chrome://`, `chrome-extension://`, `chrome-search://`, `devtools://`, `edge://`, `about:`)
 - Offline state when `skipWhenOffline` is enabled (default `true`)
+
+The toolbar popup and [side panel](https://developer.chrome.com/docs/extensions/reference/api/sidePanel) share the palette. **Sleep other tabs** checks each eligible background tab in the selected window, regardless of the memory band. The automatic two-tab limit still applies to memory checks. **Protect** adds the active HTTP or HTTPS hostname to the existing allowlist after the worker verifies the selected tab and host.
 
 ## Persistent Activity Tracking Across Restarts
 
@@ -123,13 +125,11 @@ Because Chrome reassigns all `tabId` values on restart and wipes `chrome.storage
 
 The optional Rust Native Messaging host (`native-host/`) serves both exact Chrome RAM reporting and conflict-free Folder Sync (session snapshots and settings) to any local or cloud-synced directory (iCloud Drive, Google Drive, OneDrive, Dropbox, Syncthing).
 
-### Session Snapshots (Gated on Folder Sync)
+### Session snapshots
 
-Session snapshots are only active when Folder Sync is configured. When enabled, TabCurb supports:
-- Automatic periodic captures on a configurable interval from `1` to `1440` minutes (up to 24 hours, default `5` minutes) under Settings -> Folder Sync.
-- Window-close recovery snapshots (backed by `src/background/window-cache.ts` in `chrome.storage.session`).
-- Pre-restore safety snapshots captured before restoring another snapshot.
-- Manual on-demand snapshots with optional labels.
+Manual saves use the same snapshot format and restore path with or without Folder Sync. Local snapshots share a 1 MB budget. Unpublished manual saves stay until the user deletes them or the selected folder confirms a copy. Enabling sync includes existing local sessions.
+
+Folder Sync and automatic snapshots must both be enabled for scheduled captures (every 1 to 1440 minutes, default 5), window-close recovery and pre-restore backups.
 
 ### Device Identity
 
@@ -157,7 +157,7 @@ Each native file request carries the directory selected at the start of the oper
 
 ## Permissions and Distribution
 
-- **Core permissions:** `tabs`, `storage`, `alarms`, `system.memory`, `tabGroups`, `webNavigation`.
+- **Core permissions:** `tabs`, `storage`, `alarms`, `system.memory`, `tabGroups`, `sidePanel`, `webNavigation`.
 - **Optional permissions (single-codebase Chrome Web Store compatibility):**
   - `optional_permissions`: `nativeMessaging` for exact Chrome and per-tab process RAM reporting and Folder Sync via the local Rust host binary (`native-host/`), `scripting` paired with `http://*/*` and `https://*/*` for unsaved form protection, live screen-sharing/PiP checks, and fallback in-page weight sampling without the companion, and `webRequest` paired with `http://*/*` and `https://*/*` for optional active upload detection (off by default).
   - `optional_host_permissions`: `http://*/*` and `https://*/*` for observing accessible web pages, fallback weight sampling, and optional upload detection.
@@ -175,7 +175,7 @@ Each native file request carries the directory selected at the start of the oper
 - **Extension isolation and hardening:**
   - `manifest.json` declares an explicit strict `content_security_policy.extension_pages` (`default-src 'self'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`, `connect-src https://api.github.com`), declares no `externally_connectable` and no `web_accessible_resources`, and sets `"incognito": "spanning"` (off by default in Chrome until the user enables Allow in Incognito). When enabled, TabCurb uses Incognito access solely to measure aggregate Incognito tab counts and OS renderer memory in the breakdown. Incognito tabs are never listed in the palette, never auto-discarded, never observed by content scripts, and never persisted to browser storage or Folder Sync.
   - Both `chrome.storage.local` and `chrome.storage.session` restrict access to `TRUSTED_CONTEXTS`.
-  - `chrome.runtime.onMessage` enforces a fail-closed sender allowlist (matching extension ID, extension origin, top-level `popup.html` or `options.html` only) and validates message parameter types before dispatching.
+  - `chrome.runtime.onMessage` enforces a fail-closed sender allowlist (matching extension ID, extension origin, top-level `popup.html`, `sidepanel.html` or `options.html` only) and validates message parameter types before dispatching.
   - Per-tab `chrome.scripting.executeScript` calls run with a 500 ms timeout so a hung renderer cannot stall sweeps, discarding, or the tab palette. When `allFrames` inspection times out, ranking and the tab palette fall back to the main frame (`frameIds: [0]`), and the final pre-discard check fails closed (skipping that tab for the pass) rather than discarding an unverified page with unsaved forms, PiP, or screen sharing. In-page inspection reads built-in DOM APIs via prototype descriptors and stores the form observer handle on a `Symbol` key so DOM clobbering cannot spoof protections or break observation.
 
 ## Configuration Defaults

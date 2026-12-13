@@ -12,6 +12,7 @@
     <header>
       <div class="masthead">
         <h1 class="brand"><img src="icons/icon48.png" alt="" />TabCurb</h1>
+        <button id="btn-panel" type="button" class="hidden">Side panel</button>
         <button id="btn-options" type="button">
           <svg class="icon" aria-hidden="true"><use href="ui.svg#settings"/></svg>Settings
         </button>
@@ -55,6 +56,10 @@
       <button id="btn-restore-session" type="button" class="item-action">Restore</button>
     </div>
 
+    <div class="quick-actions">
+      <button id="btn-protect-site" type="button" class="secondary hidden"></button>
+      <button id="btn-save-session" type="button" class="secondary" title="Save all windows in this profile. Folder Sync also copies saved sessions to your chosen folder.">Save session</button>
+    </div>
     <div class="search-wrap">
       <svg class="icon" aria-hidden="true"><use href="ui.svg#search"/></svg>
       <input id="search-input" type="text" role="combobox" aria-expanded="true" aria-controls="tab-list" aria-autocomplete="list" aria-label="Search open tabs" placeholder="Search open tabs" autocomplete="off" autofocus />
@@ -64,8 +69,18 @@
 
     <footer>
       <span class="shortcuts"><kbd>Enter</kbd> to switch <kbd>Esc</kbd> to close</span>
-      <button id="btn-discard" type="button"><svg class="icon" aria-hidden="true"><use href="ui.svg#moon"/></svg>Sleep idle tabs</button>
+      <button id="btn-discard" type="button" title="Sleep unprotected background tabs in this window, even when memory is available"><svg class="icon" aria-hidden="true"><use href="ui.svg#moon"/></svg>Sleep other tabs</button>
     </footer>
+    <dialog id="draft-warning" aria-labelledby="draft-title" aria-describedby="draft-page">
+      <form method="dialog">
+        <h2 id="draft-title">Sleep this tab and lose unsaved edits?</h2>
+        <p id="draft-page"></p>
+        <div class="draft-actions">
+          <button value="cancel" class="secondary" autofocus>Cancel</button>
+          <button value="confirm">Sleep anyway</button>
+        </div>
+      </form>
+    </dialog>
     <script type="module" src="popup.js"></script>
   </body>
 </html>

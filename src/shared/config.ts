@@ -1,6 +1,8 @@
 import type { TabCurbConfig } from "./types.ts";
 
 export const CONFIG_STORAGE_KEY = "tabCurb.config";
+export const SNAPSHOTS_STORAGE_KEY = "tabCurb.sessionSnapshots";
+export const KEPT_TABS_STORAGE_KEY = "tabCurb.keptTabIds";
 export const REOPEN_OPTIONS_KEY = "tabCurb.reopenOptions";
 export const SETUP_PENDING_KEY = "tabCurb.setupPending";
 export const HTTP_HOST_ORIGINS = ["http://*/*", "https://*/*"];
@@ -244,6 +246,17 @@ function matchesHostPattern(host: string, hostPattern: string): boolean {
     return matchGlob(host, hostPattern);
   }
   return host === hostPattern || host.endsWith(`.${hostPattern}`);
+}
+
+export function siteHost(url: string | undefined): string | null {
+  if (!isHttpUrl(url)) return null;
+  try {
+    const { hostname } = new URL(url);
+    // A literal hostname must never create a wildcard rule.
+    return hostname && !hostname.includes("*") ? hostname : null;
+  } catch {
+    return null;
+  }
 }
 
 export function matchesAllowlist(url: string | undefined, allowlist: string[]): boolean {

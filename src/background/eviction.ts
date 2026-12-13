@@ -52,7 +52,7 @@ export function getTabProtectedReason(
   if (isInternalUrl(tab.url)) return "Internal";
   if (!options?.ignoreLoading && tab.status === "loading") return "Loading";
   if (tab.kept) return "Kept";
-  if (config.protectActive && tab.active) return "Active";
+  if (config.protectActive && (tab.active || tab.visibleSplit)) return "Active";
   if (config.protectAudible && tab.audible) return "Audio";
   if (config.protectPinned && tab.pinned) return "Pinned";
   // Chromium keeps visibilityState === "visible" on inactive tabs only while visibly captured
@@ -103,13 +103,12 @@ export function computeOpenTabActions(
   const protectedReason = getTabProtectedReason(tab, config, sample, hasActiveUpload);
   const canClose = !tab.pinned && !tab.kept;
 
-  // Protected by a config rule or browser state (Internal, Loading, Active, Audio, Pinned, Allowlist, Sharing, PiP, Upload):
-  // hide Keep/Sleep so manual actions never contradict active protection settings.
+  // Keep on the current tab persists after switching away. Never claim another extension's protection.
   // Form protection still allows manual Sleep because users can judge when an SPA field does not hold a real draft.
   if (protectedReason !== null && protectedReason !== "Kept") {
     return {
       protectedReason,
-      canKeep: false,
+      canKeep: protectedReason === "Active" && tab.autoDiscardable !== false,
       canSleep: protectedReason === "Form" && !tab.discarded && !isFocusedActive,
       canClose,
     };

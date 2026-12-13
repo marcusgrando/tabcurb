@@ -18,6 +18,7 @@ import {
   matchesAllowlist,
   normalizeUrl,
   sanitizeConfig,
+  siteHost,
 } from "../src/shared/config.ts";
 import type { MemorySnapshot, TabSummary, TabWeightSample } from "../src/shared/types.ts";
 
@@ -73,6 +74,23 @@ describe("config helpers", () => {
     expect(normalizeUrl("https://docs.example.com/")).toBe("https://docs.example.com");
     expect(normalizeUrl("https://docs.example.com/#section")).toBe("https://docs.example.com/#section");
     expect(normalizeUrl("https://docs.example.com/guide#top")).toBe("https://docs.example.com/guide#top");
+  });
+
+  test("one-click rules are literal hosts, independent of credentials, paths, queries and fragments", () => {
+    for (const host of ["example.test", "xn--bcher-kva.test", "[::1]", "127.0.0.1"]) {
+      for (const scheme of ["http", "https"]) {
+        for (const suffix of ["", "/*", "/%2A", "/?q=*.other.test", "/#@other.test"]) {
+          const url = `${scheme}://user:password@${host}:8000${suffix}`;
+          const rule = siteHost(url);
+          expect(rule).toBe(host);
+          expect(matchesAllowlist(url, [rule!])).toBe(true);
+          expect(matchesAllowlist("https://other.test/", [rule!])).toBe(false);
+        }
+      }
+    }
+    for (const url of ["file:///test", "chrome://settings", "https://*", "https://%2a.test", "https://[", ""]) {
+      expect(siteHost(url)).toBeNull();
+    }
   });
 
   test("matchesAllowlist matches hostnames strictly and rejects cross-origin query/path spoofing", () => {
@@ -605,7 +623,7 @@ describe("action badge", () => {
 });
 
 describe("open tab action coherence", () => {
-  test("hides Keep and Sleep when tab is protected by config or loading", () => {
+  test("allows Keep on the active tab and hides Sleep while protected", () => {
     const cfg = sanitizeConfig({ protectPinned: true, protectActive: true, protectAudible: true });
     expect(computeOpenTabActions(makeTab(1, { pinned: true }), cfg)).toEqual({
       protectedReason: "Pinned",
@@ -615,7 +633,7 @@ describe("open tab action coherence", () => {
     });
     expect(computeOpenTabActions(makeTab(2, { active: true }), cfg)).toEqual({
       protectedReason: "Active",
-      canKeep: false,
+      canKeep: true,
       canSleep: false,
       canClose: true,
     });

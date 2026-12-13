@@ -1,4 +1,6 @@
 import {
+  CONFIG_STORAGE_KEY,
+  SNAPSHOTS_STORAGE_KEY,
   DEFAULT_CONFIG,
   HTTP_HOST_ORIGINS,
   MAX_DISCARDS_WITHOUT_RELIEF,
@@ -75,7 +77,6 @@ const uninstallManualWrap = document.getElementById("uninstall-manual-wrap") as 
 const uninstallCmd = document.getElementById("uninstall-cmd") as HTMLElement;
 const btnCopyUninstall = document.getElementById("btn-copy-uninstall") as HTMLButtonElement;
 const uninstallTerminalStep = document.getElementById("uninstall-terminal-step") as HTMLElement;
-const snapshotsCardEl = document.getElementById("snapshots-card") as HTMLElement;
 const btnSaveSnapshot = document.getElementById("btn-save-snapshot") as HTMLButtonElement;
 const btnClearSnapshots = document.getElementById("btn-clear-snapshots") as HTMLButtonElement;
 const snapshotLabelInput = document.getElementById("snapshot-label") as HTMLInputElement;
@@ -818,7 +819,6 @@ let currentDeviceId: string | null = null;
 let supportsDeviceManagement = false;
 let syncedDevices: SyncedDeviceInfo[] = [];
 let syncEnabledState = false;
-let hasStoredSnapshots = false;
 
 function shortDeviceTag(deviceId: string): string {
   const cleaned = deviceId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 4).toLowerCase();
@@ -860,10 +860,6 @@ function formatTabUrl(url: string): string {
   } catch {
     return url.length > 72 ? `${url.slice(0, 71)}…` : url;
   }
-}
-
-function updateSnapshotsCardVisibility(): void {
-  snapshotsCardEl.classList.toggle("hidden", !syncEnabledState && !hasStoredSnapshots);
 }
 
 function renderSyncedDevicesUI(): void {
@@ -1041,7 +1037,6 @@ async function refreshSyncUI(): Promise<void> {
     syncControlsEl.classList.add("hidden");
     syncSnapshotsConfigEl.classList.add("hidden");
     renderSyncedDevicesUI();
-    updateSnapshotsCardVisibility();
     btnSyncNow.classList.add("hidden");
     btnSyncDisable.classList.add("hidden");
     syncStatusEl.textContent = "Enable and connect Local Companion under System below to use Folder Sync.";
@@ -1057,7 +1052,6 @@ async function refreshSyncUI(): Promise<void> {
     syncControlsEl.classList.add("hidden");
     syncSnapshotsConfigEl.classList.add("hidden");
     renderSyncedDevicesUI();
-    updateSnapshotsCardVisibility();
     btnSyncNow.classList.add("hidden");
     btnSyncDisable.classList.add("hidden");
     syncStatusEl.textContent =
@@ -1071,7 +1065,6 @@ async function refreshSyncUI(): Promise<void> {
   syncEnabledState = Boolean(status.enabled);
   syncControlsEl.classList.remove("hidden");
   syncSnapshotsConfigEl.classList.toggle("hidden", !syncEnabledState);
-  updateSnapshotsCardVisibility();
   btnSyncNow.classList.toggle("hidden", !syncEnabledState);
   btnSyncDisable.classList.toggle("hidden", !syncEnabledState);
   syncFolderInput.value = status.syncDir ?? "";
@@ -1437,10 +1430,8 @@ function buildSnapshotScrollList(
 
 async function refreshSnapshotsUI(): Promise<void> {
   const snapshots = (await chrome.runtime.sendMessage({ type: "get_snapshots" })) as SnapshotListItem[];
-  hasStoredSnapshots = Array.isArray(snapshots) && snapshots.length > 0;
-  updateSnapshotsCardVisibility();
   snapshotList.replaceChildren();
-  if (!hasStoredSnapshots) {
+  if (!Array.isArray(snapshots) || snapshots.length === 0) {
     const empty = document.createElement("div");
     empty.className = "snapshot-meta";
     empty.textContent = "No snapshots captured yet.";
@@ -2034,7 +2025,15 @@ btnSetupDismiss.addEventListener("click", async () => {
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== "local" || !(SETUP_PENDING_KEY in changes)) return;
+  if (areaName !== "local") return;
+  const configChange = changes[CONFIG_STORAGE_KEY];
+  if (configChange && document.activeElement !== allowlist && !debounceTimers.has("allowlist")) {
+    const config = sanitizeConfig(configChange.newValue);
+    writeFieldFrom("allowlist", config);
+    syncResetButtons();
+  }
+  if (SNAPSHOTS_STORAGE_KEY in changes && !btnSaveSnapshot.disabled) void refreshSnapshotsUI();
+  if (!(SETUP_PENDING_KEY in changes)) return;
   setupVisible = Boolean(changes[SETUP_PENDING_KEY]?.newValue);
   renderSetupCard();
 });

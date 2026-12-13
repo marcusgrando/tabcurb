@@ -1,13 +1,17 @@
-import { buildQuickUpdateCommand } from "../shared/config.ts";
+import { CONFIG_STORAGE_KEY, KEPT_TABS_STORAGE_KEY, buildQuickUpdateCommand, siteHost } from "../shared/config.ts";
 import type {
+  BackgroundMessage,
   ChromeMemoryBreakdown,
   MemoryPressure,
   MemorySnapshot,
   OpenTabInfo,
   RestoreMode,
+  SessionSnapshot,
   StatusPayload,
   UpdateAvailableInfo,
 } from "../shared/types.ts";
+
+type ActionResult = { ok: boolean; error?: string; confirmationRequired?: boolean };
 
 const searchInput = document.getElementById("search-input") as HTMLInputElement;
 const listEl = document.getElementById("tab-list") as HTMLElement;
@@ -20,6 +24,14 @@ const btnBreakdown = document.getElementById("btn-breakdown") as HTMLButtonEleme
 const memoryBreakdownPanel = document.getElementById("memory-breakdown") as HTMLElement;
 const statLoaded = document.getElementById("stat-loaded") as HTMLElement;
 const statDiscarded = document.getElementById("stat-discarded") as HTMLElement;
+const panel = location.pathname === "/sidepanel.html";
+document.body.classList.toggle("panel", panel);
+const btnPanel = document.getElementById("btn-panel") as HTMLButtonElement;
+const btnSave = document.getElementById("btn-save-session") as HTMLButtonElement;
+const btnProtect = document.getElementById("btn-protect-site") as HTMLButtonElement;
+const draftWarning = document.getElementById("draft-warning") as HTMLDialogElement;
+const draftPage = document.getElementById("draft-page") as HTMLElement;
+let currentWindowId: number | undefined;
 const btnDiscard = document.getElementById("btn-discard") as HTMLButtonElement;
 const btnOptions = document.getElementById("btn-options") as HTMLButtonElement;
 const actionStatus = document.getElementById("action-status") as HTMLElement;
@@ -365,7 +377,7 @@ async function activateTab(tabId: number): Promise<void> {
   if (typeof updated?.windowId === "number") {
     await chrome.windows.update(updated.windowId, { focused: true }).catch(() => {});
   }
-  window.close();
+  if (!panel) window.close();
 }
 
 function showActionStatus(text: string): void {
@@ -373,8 +385,27 @@ function showActionStatus(text: string): void {
   actionStatus.classList.remove("hidden");
 }
 
-async function refreshStatus(): Promise<StatusPayload> {
-  const status = (await chrome.runtime.sendMessage({ type: "get_status" })) as StatusPayload;
+let refreshId = 0;
+async function refreshStatus(): Promise<void> {
+  const id = ++refreshId;
+  const [status, [active]]: [StatusPayload, chrome.tabs.Tab[]] = await Promise.all([
+    chrome.runtime.sendMessage({ type: "get_status" }),
+    chrome.tabs.query({ active: true, currentWindow: true }),
+  ]);
+  if (refreshId !== id) return;
+  const host = active && !active.incognito ? siteHost(active.url) : null;
+  btnProtect.classList.toggle("hidden", !host);
+  if (host && active?.id !== undefined) {
+    const tabId = active.id;
+    const protectedSite = status.config.allowlist.includes(host);
+    btnProtect.textContent = protectedSite ? `Protected · ${host}` : `Protect ${host}`;
+    btnProtect.title = protectedSite ? "Manage protected sites in Settings" : `Keep ${host} and its subdomains awake`;
+    btnProtect.disabled = protectedSite;
+    btnProtect.onclick = () => runAction(btnProtect, async () => {
+      const result = await chrome.runtime.sendMessage<BackgroundMessage, ActionResult>({ type: "protect_site", tabId, host });
+      return result.ok ? `Protected ${host} and its subdomains.` : result.error;
+    });
+  }
   openTabs = status.openTabs ?? [];
   statLoaded.textContent = String(status.loadedCount);
   statDiscarded.textContent = String(status.discardedCount);
@@ -435,7 +466,36 @@ async function refreshStatus(): Promise<StatusPayload> {
   }
 
   renderOpenTabs();
-  return status;
+}
+
+async function runAction(button: HTMLButtonElement, action: () => Promise<string | undefined>): Promise<void> {
+  button.disabled = true;
+  actionStatus.classList.add("hidden");
+  try {
+    const feedback = await action();
+    if (feedback) showActionStatus(feedback);
+  } catch (error) {
+    showActionStatus(error instanceof Error ? error.message : "Action failed. Try again.");
+  } finally {
+    button.disabled = false;
+    await refreshStatus();
+  }
+}
+
+async function sleepTab(tab: OpenTabInfo): Promise<string | undefined> {
+  const request: BackgroundMessage = { type: "discard_tab", tabId: tab.id };
+  if (!tab.hasUnsavedForm) {
+    const result = await chrome.runtime.sendMessage<BackgroundMessage, ActionResult>(request);
+    if (!result.confirmationRequired) return result.ok ? undefined : result.error ?? "This tab cannot sleep right now.";
+  }
+  draftPage.textContent = tab.title || tab.url;
+  draftWarning.returnValue = "cancel";
+  const decision = new Promise<void>(resolve => draftWarning.addEventListener("close", () => resolve(), { once: true }));
+  draftWarning.showModal();
+  await decision;
+  if (draftWarning.returnValue !== "confirm") return;
+  const result = await chrome.runtime.sendMessage<BackgroundMessage, ActionResult>({ ...request, confirmedUrl: tab.url });
+  if (!result.ok) return result.error ?? "The page changed or is protected. The tab stayed awake.";
 }
 
 function renderOpenTabs(): void {
@@ -550,9 +610,10 @@ function renderOpenTabs(): void {
       keepBtn.textContent = tab.kept ? "Kept" : "Keep";
       keepBtn.addEventListener("click", async (event) => {
         event.stopPropagation();
-        keepBtn.disabled = true;
-        await chrome.runtime.sendMessage({ type: "toggle_keep_tab", tabId: tab.id });
-        await refreshStatus();
+        await runAction(keepBtn, async () => {
+          const result = await chrome.runtime.sendMessage<BackgroundMessage, ActionResult>({ type: "set_keep_tab", tabId: tab.id, kept: !tab.kept });
+          if (!result.ok) return result.error ?? "Could not change this tab’s protection.";
+        });
       });
       right.appendChild(keepBtn);
     }
@@ -567,9 +628,7 @@ function renderOpenTabs(): void {
       sleepBtn.textContent = "Sleep";
       sleepBtn.addEventListener("click", async (event) => {
         event.stopPropagation();
-        sleepBtn.disabled = true;
-        await chrome.runtime.sendMessage({ type: "discard_tab", tabId: tab.id });
-        await refreshStatus();
+        await runAction(sleepBtn, () => sleepTab(tab));
       });
       right.appendChild(sleepBtn);
     }
@@ -631,19 +690,43 @@ searchInput.addEventListener("keydown", async (event) => {
       await activateTab(target.id);
     }
   } else if (event.key === "Escape") {
-    window.close();
+    if (!panel) window.close();
+    else {
+      searchInput.value = "";
+      renderOpenTabs();
+    }
   }
 });
 
-btnDiscard.addEventListener("click", async () => {
-  btnDiscard.disabled = true;
-  const res = (await chrome.runtime.sendMessage({ type: "discard_idle_now" })) as {
-    discarded?: number;
-  };
-  await refreshStatus();
-  showActionStatus(`Put ${res?.discarded ?? 0} idle tab(s) to sleep.`);
-  btnDiscard.disabled = false;
+btnPanel.addEventListener("click", async () => {
+  if (currentWindowId === undefined) return;
+  try {
+    await chrome.sidePanel.open({ windowId: currentWindowId });
+    window.close();
+  } catch {
+    showActionStatus("Could not open the side panel in this window.");
+  }
 });
+
+btnSave.addEventListener("click", () => runAction(btnSave, async () => {
+  const result = await chrome.runtime.sendMessage<BackgroundMessage, ActionResult & { snapshot?: SessionSnapshot }>({
+    type: "capture_snapshot_now",
+  });
+  if (!result.snapshot) return result.error ?? "No web tabs available to save.";
+  const { complete, tabCount } = result.snapshot;
+  return `Saved ${complete ? "session" : "partial session"} (${tabCount} tabs). Restore it in Settings.`;
+}));
+
+btnDiscard.addEventListener("click", () => runAction(btnDiscard, async () => {
+  if (currentWindowId === undefined) return "No current window.";
+  const result = await chrome.runtime.sendMessage<BackgroundMessage, ActionResult & { discarded: number; failed: number }>({
+    type: "sleep_others", windowId: currentWindowId,
+  });
+  if (!result.ok) return result.error;
+  const count = result.discarded;
+  const summary = count === 1 ? "Put 1 tab to sleep." : `Put ${count} tabs to sleep.`;
+  return result.failed ? `${summary} Could not suspend ${result.failed}.` : summary;
+}));
 
 btnOptions.addEventListener("click", () => {
   void chrome.runtime.openOptionsPage();
@@ -749,6 +832,26 @@ btnDismissUpdate.addEventListener("click", async () => {
 });
 
 async function init(): Promise<void> {
+  currentWindowId = (await chrome.windows.getCurrent()).id;
+  if (!panel && currentWindowId !== undefined && typeof chrome.sidePanel?.open === "function") btnPanel.classList.remove("hidden");
+  if (panel) {
+    let pending: number | undefined;
+    const refresh = () => {
+      window.clearTimeout(pending);
+      pending = window.setTimeout(() => void refreshStatus(), 150);
+    };
+    chrome.tabs.onActivated.addListener(refresh);
+    chrome.tabs.onCreated.addListener(refresh);
+    chrome.tabs.onRemoved.addListener(refresh);
+    chrome.tabs.onReplaced.addListener(refresh);
+    chrome.tabs.onUpdated.addListener((_id, change) => {
+      if (change.title || change.url || change.status || change.discarded !== undefined ||
+          change.audible !== undefined || change.pinned !== undefined || change.autoDiscardable !== undefined) refresh();
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && (CONFIG_STORAGE_KEY in changes || KEPT_TABS_STORAGE_KEY in changes)) refresh();
+    });
+  }
   await refreshStatus();
   searchInput.focus();
 }

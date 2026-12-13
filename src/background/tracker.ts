@@ -1,4 +1,4 @@
-import { createAsyncQueue, isInternalUrl, normalizeUrl } from "../shared/config.ts";
+import { KEPT_TABS_STORAGE_KEY, createAsyncQueue, isInternalUrl, normalizeUrl } from "../shared/config.ts";
 import type { ActivityState, TabSummary } from "../shared/types.ts";
 
 export const ACTIVITY_STORAGE_KEY = "tabCurb.activity";
@@ -8,7 +8,6 @@ export const ACTIVITY_STORAGE_KEY = "tabCurb.activity";
  * the history is rewritten only when a tab closes or Chrome restarts.
  */
 export const URL_HISTORY_STORAGE_KEY = "tabCurb.activityByUrl";
-export const KEPT_TABS_STORAGE_KEY = "tabCurb.keptTabIds";
 export const enqueueActivityUpdate = createAsyncQueue();
 const MAX_TRACKED_URLS = 2000;
 /** Hash-state URLs can reach megabytes. They rank as "now" after a restart instead of bloating storage. */
@@ -314,18 +313,23 @@ export async function saveKeptTabIds(ids: Set<number>): Promise<void> {
   await chrome.storage.local.set({ [KEPT_TABS_STORAGE_KEY]: [...ids] });
 }
 
-export async function toggleKeptTabId(tabId: number): Promise<boolean> {
+export async function setKeptTab(tabId: number, kept: boolean): Promise<boolean> {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.incognito || isInternalUrl(tab.url ?? tab.pendingUrl)) return false;
   const ids = await loadKeptTabIds();
-  let kept: boolean;
-  if (ids.has(tabId)) {
-    ids.delete(tabId);
-    kept = false;
-  } else {
-    ids.add(tabId);
-    kept = true;
+  if (ids.has(tabId) === kept) return true;
+  if (kept && tab.autoDiscardable === false) return false;
+  await chrome.tabs.update(tabId, { autoDiscardable: !kept });
+  if (kept) ids.add(tabId);
+  else ids.delete(tabId);
+  try {
+    await saveKeptTabIds(ids);
+  } catch (error) {
+    await chrome.tabs.update(tabId, { autoDiscardable: kept });
+    throw error;
   }
-  await saveKeptTabIds(ids);
-  return kept;
+  if (kept && (tab.discarded || tab.status === "unloaded")) await chrome.tabs.reload(tabId);
+  return true;
 }
 
 export async function removeKeptTabId(tabId: number): Promise<void> {
@@ -339,6 +343,7 @@ export async function replaceKeptTabId(oldTabId: number, newTabId: number): Prom
   if (oldTabId === newTabId) return;
   const ids = await loadKeptTabIds();
   if (ids.delete(oldTabId)) {
+    await chrome.tabs.update(newTabId, { autoDiscardable: false });
     ids.add(newTabId);
     await saveKeptTabIds(ids);
   }

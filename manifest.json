@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TabCurb",
-  "version": "0.13.4",
+  "version": "0.14.0",
   "description": "Strict Chrome memory budget, banded tab discarding, fast startup, and conflict-free session backup.",
   "homepage_url": "https://github.com/marcusgrando/tabcurb",
   "incognito": "spanning",
@@ -16,6 +16,7 @@
     "alarms",
     "system.memory",
     "tabGroups",
+    "sidePanel",
     "webNavigation"
   ],
   "optional_permissions": [
@@ -43,6 +44,7 @@
       "128": "icons/icon128.png"
     }
   },
+  "side_panel": { "default_path": "sidepanel.html" },
   "options_page": "options.html",
   "commands": {
     "_execute_action": {

@@ -314,7 +314,7 @@ try {
   const chatUrlAfterNav = chatPage.url();
   await expectDirty(false, "unmounting landing composer on SPA route transition clears Form", chatUrlAfterNav);
 
-  // Manual Sleep succeeds on a Form-protected background tab.
+  // Only a second request for this page may override a live draft.
   await message.fill("Manual sleep test");
   await expectDirty(true, "draft before manual sleep", chatUrlAfterNav);
   await options.bringToFront();
@@ -323,8 +323,17 @@ try {
   assert.equal(chatStatus.canSleep, true);
   assert.deepEqual(
     await options.evaluate(tabId => chrome.runtime.sendMessage({ type: "discard_tab", tabId }), chatStatus.id),
+    { ok: false, confirmationRequired: true },
+  );
+  assert.equal((await status(chatUrlAfterNav)).discarded, false);
+  assert.deepEqual(
+    await options.evaluate(tabId => chrome.runtime.sendMessage({ type: "discard_tab", tabId, confirmedUrl: "https://other.test/" }), chatStatus.id),
+    { ok: false },
+  );
+  assert.deepEqual(
+    await options.evaluate(({ tabId, confirmedUrl }) => chrome.runtime.sendMessage({ type: "discard_tab", tabId, confirmedUrl }),
+      { tabId: chatStatus.id, confirmedUrl: chatStatus.url }),
     { ok: true },
-    "manual discard_tab overrides Form protection",
   );
   const chatAfterDiscard = await status(chatUrlAfterNav);
   assert.equal(chatAfterDiscard.discarded, true, "manually slept Form tab must be discarded");

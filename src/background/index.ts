@@ -2,6 +2,7 @@ import {
   CONFIG_STORAGE_KEY,
   DEFAULT_CONFIG,
   isInternalUrl,
+  siteHost,
   loadConfig,
   MAX_DISCARDS_WITHOUT_RELIEF,
   REOPEN_OPTIONS_KEY,
@@ -116,7 +117,7 @@ import {
   replaceTrackedTab,
   saveActivityState,
   syncActiveTabs,
-  toggleKeptTabId,
+  setKeptTab,
   toTabSummary,
 } from "./tracker.ts";
 import {
@@ -381,6 +382,15 @@ async function queryAllTabs(updateCache = true): Promise<TabSummary[]> {
       const summary = toTabSummary(tab, keptIds);
       if (summary) summaries.push(summary);
     }
+    const activeSplits = new Map<number, number>();
+    for (const tab of summaries) {
+      if (tab.active && tab.splitViewId !== undefined && tab.splitViewId >= 0) {
+        activeSplits.set(tab.windowId, tab.splitViewId);
+      }
+    }
+    for (const tab of summaries) {
+      tab.visibleSplit = tab.splitViewId !== undefined && activeSplits.get(tab.windowId) === tab.splitViewId;
+    }
     if (updateCache) {
       await cacheWindowTabs(summaries);
     }
@@ -391,21 +401,22 @@ async function queryAllTabs(updateCache = true): Promise<TabSummary[]> {
 async function discardTabSafely(
   tabId: number,
   config: TabCurbConfig,
-  mode: "manual" | "automatic" | "startup",
-  plannedLastActiveAt?: number,
-): Promise<boolean> {
+  mode: "manual" | "automatic" | "startup" | "others",
+  options: { plannedLastActiveAt?: number; confirmedUrl?: string; windowId?: number } = {},
+): Promise<{ ok: boolean; confirmationRequired?: boolean }> {
+  const { plannedLastActiveAt, confirmedUrl, windowId } = options;
   const protectionOpts = mode === "startup" ? { ignoreLoading: true } : undefined;
   const [initialRaw, initialKeptIds] = await Promise.all([chrome.tabs.get(tabId), loadKeptTabIds()]);
   const initialLive = toTabSummary(initialRaw, initialKeptIds);
-  if (!initialLive || initialLive.discarded) return false;
-  if (mode === "startup" && isStartupTabTouched(tabId)) return false;
+  if (!initialLive || initialLive.discarded) return { ok: false };
+  if (mode === "startup" && isStartupTabTouched(tabId)) return { ok: false };
   if (
     (mode === "manual"
       ? !computeOpenTabActions(initialLive, config).canSleep
       : isTabProtected(initialLive, config, undefined, false, protectionOpts)) ||
     hasLiveUploadProtectionForTab(tabId)
   ) {
-    return false;
+    return { ok: false };
   }
   let liveSample: TabWeightSample | undefined;
   // Startup sweeps only target untouched restored background tabs, which cannot hold
@@ -416,7 +427,7 @@ async function discardTabSafely(
     // Fail closed when live inspection times out so a busy tab or slow third-party iframe
     // never loses unsaved forms, Picture-in-Picture, or screen sharing.
     if (liveProtection.timedOut) {
-      return false;
+      return { ok: false };
     }
     liveSample = {
       jsHeapBytes: 0,
@@ -432,28 +443,41 @@ async function discardTabSafely(
   return enqueueActivityUpdate(async () => {
     const [raw, keptIds] = await Promise.all([chrome.tabs.get(tabId), loadKeptTabIds()]);
     const live = toTabSummary(raw, keptIds);
-    if (!live || live.discarded) return false;
-    if (mode === "startup" && isStartupTabTouched(tabId)) return false;
+    if (!live || live.discarded) return { ok: false };
+    if (mode === "startup" && isStartupTabTouched(tabId)) return { ok: false };
+    if (mode === "others" && (live.windowId !== windowId || live.active)) return { ok: false };
+    if (confirmedUrl !== undefined && live.url !== confirmedUrl) return { ok: false };
+    if (mode === "manual" && live.active && (await chrome.windows.get(live.windowId)).focused) return { ok: false };
+    // A pane can become visible while we inspect a draft, even without a tab activation on this side.
+    if (!live.active && live.splitViewId !== undefined && live.splitViewId >= 0) {
+      const active = await chrome.tabs.query({ windowId: live.windowId, active: true });
+      if (active.some(tab => tab.active && tab.windowId === live.windowId && toTabSummary(tab)?.splitViewId === live.splitViewId)) {
+        return { ok: false };
+      }
+    }
     if (
       mode === "manual"
         ? !computeOpenTabActions(live, config, liveSample).canSleep
         : isTabProtected(live, config, liveSample, false, protectionOpts)
     ) {
-      return false;
+      return { ok: false };
+    }
+    if (mode === "manual" && liveSample?.hasUnsavedForm && config.protectUnsavedForms && confirmedUrl === undefined) {
+      return { ok: false, confirmationRequired: true };
     }
     if (plannedLastActiveAt !== undefined) {
       // A tab used during form inspection must be ranked again on the next pass.
       const state = await loadActivityState({ includeUrlHistory: false });
-      if (getTabLastActiveAt(state, live, 0) !== plannedLastActiveAt) return false;
+      if (getTabLastActiveAt(state, live, 0) !== plannedLastActiveAt) return { ok: false };
     }
     // Always consult the live upload observer (not a snapshot config captured earlier in a sweep)
     // and re-check synchronous in-flight/cooldown protection immediately before chrome.tabs.discard.
     if ((await checkTabHasActiveUpload(tabId)) || hasLiveUploadProtectionForTab(tabId)) {
-      return false;
+      return { ok: false };
     }
     const discardedTab = await chrome.tabs.discard(tabId);
     if (discardedTab && discardedTab.discarded === false) {
-      return false;
+      return { ok: false };
     }
     const nextTabId = discardedTab?.id;
     if (typeof nextTabId === "number" && nextTabId !== tabId) {
@@ -462,8 +486,27 @@ async function discardTabSafely(
       if (replaced !== state) await saveActivityState(replaced, state);
       await replaceKeptTabId(tabId, nextTabId);
     }
-    return true;
+    return { ok: true };
   });
+}
+
+async function sleepOthers(windowId: number) {
+  const config = await loadConfig();
+  if (config.skipWhenOffline && !isBrowserOnline()) return { ok: false, error: "Sleep is paused while offline." };
+  const tabs = await queryAllTabs(false);
+  let discarded = 0;
+  let failed = 0;
+  for (const tab of tabs) {
+    if (tab.windowId !== windowId || tab.active || tab.visibleSplit || tab.discarded || isTabProtected(tab, config)) continue;
+    if (isRestoreInFlight() || (config.skipWhenOffline && !isBrowserOnline())) break;
+    try {
+      if ((await discardTabSafely(tab.id, config, "others", { windowId })).ok) discarded++;
+    } catch {
+      // A closed tab must not cancel the rest of the window.
+      failed++;
+    }
+  }
+  return { ok: true, discarded, failed };
 }
 
 async function ensureAlarm(): Promise<void> {
@@ -622,7 +665,7 @@ async function runSweep(
       try {
         const plannedLastActiveAt = mode === "sweep" && !atSizeBand ? getTabLastActiveAt(activity, tab, 0) : undefined;
         const discardMode = mode === "startup" ? "startup" : "automatic";
-        if (await discardTabSafely(tab.id, config, discardMode, plannedLastActiveAt)) {
+        if ((await discardTabSafely(tab.id, config, discardMode, { plannedLastActiveAt })).ok) {
           discarded++;
         } else if (mode === "startup" && tab.status === "complete" && !isStartupTabTouched(tab.id)) {
           startupFailedCompleteTabIds.add(tab.id);
@@ -1113,7 +1156,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
-const TRUSTED_UI_PATHS = new Set(["/popup.html", "/options.html"]);
+const TRUSTED_UI_PATHS = new Set(["/popup.html", "/sidepanel.html", "/options.html"]);
 
 function isTrustedUiSender(sender: chrome.runtime.MessageSender): boolean {
   const extId = chrome.runtime?.id;
@@ -1169,42 +1212,31 @@ chrome.runtime.onMessage.addListener((message: BackgroundMessage | string, sende
   return true;
 });
 
+async function saveVersionedConfig(changes: Partial<TabCurbConfig>) {
+  const next = await saveConfig(changes);
+  const identity = await loadDeviceIdentity();
+  const previous = await getLocalConfigVersion();
+  await setLocalConfigVersion({ updatedAt: Math.max(Date.now(), previous.updatedAt + 1), deviceId: identity.deviceId });
+  return next;
+}
+
 async function handleMessage(message: BackgroundMessage): Promise<unknown> {
   switch (message.type) {
     case "get_status":
       return buildStatus(message.includeTabs !== false);
     case "discard_tab":
       if (!isPositiveInt(message.tabId)) return { ok: false, error: "Invalid tabId." };
-      try {
-        const config = await loadConfig();
-        return { ok: await discardTabSafely(message.tabId, config, "manual") };
-      } catch {
-        return { ok: false };
+      if (message.confirmedUrl !== undefined && !isNonEmptyString(message.confirmedUrl)) {
+        return { ok: false, error: "Invalid confirmation URL." };
       }
-    case "toggle_keep_tab": {
-      if (!isPositiveInt(message.tabId)) return { ok: false, error: "Invalid tabId." };
-      try {
-        const target = await chrome.tabs.get(message.tabId);
-        if (target.incognito) return { ok: false };
-      } catch {
-        return { ok: false };
-      }
-      const kept = await enqueueActivityUpdate(async () => {
-        const nextKept = await toggleKeptTabId(message.tabId);
-        await updateCachedTabKept(message.tabId, nextKept);
-        return nextKept;
+      return discardTabSafely(message.tabId, await loadConfig(), "manual", { confirmedUrl: message.confirmedUrl });
+    case "set_keep_tab": {
+      if (!isPositiveInt(message.tabId) || typeof message.kept !== "boolean") return { ok: false, error: "Invalid Keep request." };
+      return enqueueActivityUpdate(async () => {
+        if (!(await setKeptTab(message.tabId, message.kept))) return { ok: false };
+        await updateCachedTabKept(message.tabId, message.kept);
+        return { ok: true, kept: message.kept };
       });
-      if (kept) {
-        try {
-          const tab = await chrome.tabs.get(message.tabId);
-          if (tab.discarded) {
-            await chrome.tabs.reload(message.tabId);
-          }
-        } catch {
-          // Tab may have been closed concurrently.
-        }
-      }
-      return { ok: true, kept };
     }
     case "close_tab": {
       if (!isPositiveInt(message.tabId)) return { ok: false, error: "Invalid tabId." };
@@ -1219,8 +1251,22 @@ async function handleMessage(message: BackgroundMessage): Promise<unknown> {
         return { ok: false };
       }
     }
-    case "discard_idle_now":
-      return runSweep("sweep");
+    case "sleep_others":
+      if (!isPositiveInt(message.windowId)) return { ok: false, error: "Invalid windowId." };
+      return sleepOthers(message.windowId);
+    case "protect_site": {
+      if (!isPositiveInt(message.tabId) || !isNonEmptyString(message.host)) return { ok: false, error: "Invalid site." };
+      const saved = await enqueueConfigMutation(async () => {
+        const tab = await chrome.tabs.get(message.tabId);
+        if (tab.incognito || !tab.active || siteHost(tab.url) !== message.host) return false;
+        const { allowlist } = await loadConfig();
+        if (!allowlist.includes(message.host)) await saveVersionedConfig({ allowlist: [...allowlist, message.host] });
+        return true;
+      });
+      if (!saved) return { ok: false, error: "The active site changed. Try again." };
+      if (await isFolderSyncOptedIn()) void syncConfig().catch(() => {});
+      return { ok: true };
+    }
     case "dismiss_update": {
       if (!isNonEmptyString(message.version)) return { ok: false, error: "Invalid version." };
       await dismissUpdateVersion(message.version);
@@ -1232,14 +1278,7 @@ async function handleMessage(message: BackgroundMessage): Promise<unknown> {
       const previousConfig = await loadConfig();
       // Maintain identical lock order (configMutationQueue -> localSnapshotQueue) as pullConfigFromSync.
       const saved = await enqueueConfigMutation(async () => {
-        const apply = async () => {
-          const next = await saveConfig(message.config);
-          const identity = await loadDeviceIdentity();
-          const previous = await getLocalConfigVersion();
-          const nextVer = { updatedAt: Math.max(Date.now(), previous.updatedAt + 1), deviceId: identity.deviceId };
-          await setLocalConfigVersion(nextVer);
-          return next;
-        };
+        const apply = () => saveVersionedConfig(message.config);
         return message.config.enableSessionSnapshots !== undefined
           ? runSerializedWithSnapshots(apply)
           : apply();
@@ -1274,9 +1313,6 @@ async function handleMessage(message: BackgroundMessage): Promise<unknown> {
       return snapshot ? { ok: true, snapshot } : { ok: false, error: "Snapshot unavailable." };
     }
     case "capture_snapshot_now": {
-      if (!(await isFolderSyncOptedIn())) {
-        return { ok: false, error: "Configure a sync folder first to save session snapshots." };
-      }
       const label = typeof message.label === "string" ? message.label : undefined;
       const [tabs, activity] = await Promise.all([queryAllTabs(), loadActivityState()]);
       const snapshot = await captureSessionSnapshot(tabs, {

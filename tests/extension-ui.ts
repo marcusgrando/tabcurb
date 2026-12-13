@@ -67,6 +67,7 @@ try {
   await options.setViewportSize({ width: 320, height: 700 });
   assert.ok(await options.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 
+  assert.ok(await options.locator("#snapshots-card").isVisible(), "Manual backups work before Folder Sync is configured");
   // Session recovery caps the initial list at 20 scrollable items with an expand button, and inspects tabs without overflow.
   await worker.evaluate(() => chrome.storage.local.set({
     "tabCurb.sessionSnapshots": Array.from({ length: 23 }, (_, i) => ({
@@ -87,7 +88,7 @@ try {
   }));
   await options.setViewportSize({ width: 1024, height: 720 });
   await options.reload();
-  await options.locator("#snapshots-card").waitFor({ state: "visible" });
+  await options.locator("#snapshot-list .snapshot-item").first().waitFor({ state: "visible" });
   assert.equal(await options.locator("#snapshot-list .snapshot-item").count(), 20);
   assert.match(await options.locator(".snapshot-item").first().innerText(), /partial/i);
   assert.doesNotMatch(await options.locator(".snapshot-item").nth(1).innerText(), /partial/i);
@@ -135,6 +136,7 @@ try {
   await popup.locator(".tab-item").first().waitFor();
   assert.match(await popup.locator("#memory-badge").innerText(), /^(Normal|Moderate|Critical) · [\d.]+ GB free$/);
   assert.ok(await popup.locator(".bar-track").isHidden());
+  assert.ok(await popup.locator("#btn-panel").isVisible());
   const search = popup.getByRole("combobox", { name: "Search open tabs" });
   await search.fill("no matching tab");
   assert.ok(await popup.locator(".empty").isVisible());
@@ -203,6 +205,41 @@ try {
     return active?.url === "https://work.example.test/3" && !active.discarded;
   });
 
+  const launcher = await context.newPage();
+  await launcher.goto(new URL("popup.html", worker.url()).href);
+  const launched = launcher.waitForEvent("close");
+  await launcher.locator("#btn-panel").click();
+  await launched;
+  await options.waitForFunction(async () =>
+    (await chrome.runtime.getContexts({})).some(view => view.contextType === "SIDE_PANEL"));
+  const sidePanel = await worker.evaluate(() => chrome.sidePanel.getOptions({}));
+  assert.equal(sidePanel.path, "sidepanel.html");
+  const panel = await context.newPage();
+  trackErrors(panel);
+  await panel.setViewportSize({ width: 320, height: 700 });
+  await panel.goto(new URL("sidepanel.html", worker.url()).href);
+  await panel.locator(".tab-item").first().waitFor();
+  assert.ok(await panel.locator("#btn-panel").isHidden());
+  assert.ok(await panel.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await panel.getByRole("option", { name: /Project notes 3/ }).locator(".item-title").click();
+  await panel.locator("#btn-protect-site").filter({ hasText: "work.example.test" }).waitFor();
+  const activeRow = panel.getByRole("option", { name: /Project notes 3/ });
+  await activeRow.getByRole("button", { name: "Keep", exact: true }).click();
+  await activeRow.getByRole("button", { name: "Kept", exact: true }).waitFor();
+  assert.equal(await worker.evaluate(async () => (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.autoDiscardable), false);
+  await activeRow.getByRole("button", { name: "Kept", exact: true }).click();
+  await activeRow.getByRole("button", { name: "Keep", exact: true }).waitFor();
+  assert.equal(await worker.evaluate(async () => (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.autoDiscardable), true);
+  await panel.locator("#btn-discard").click();
+  await panel.locator("#action-status").filter({ hasText: "Put 8 tabs to sleep." }).waitFor({ timeout: 5000 });
+  await panel.locator("#btn-protect-site").click();
+  await panel.locator("#btn-protect-site:disabled").waitFor();
+  await panel.locator("#btn-save-session").click();
+  await panel.locator("#action-status").filter({ hasText: "Saved" }).waitFor();
+  await options.locator("#snapshot-list .snapshot-item").filter({ hasText: "9 tabs" }).waitFor({ timeout: 3000 });
+  assert.equal(await options.locator("#allowlist").inputValue(), "work.example.test");
+  await panel.close();
+
   // Update banner appears in the popup when a newer release is cached and hides after dismissal.
   await worker.evaluate(() => chrome.storage.local.set({
     "tabCurb.updateState": {
@@ -232,7 +269,7 @@ try {
     chrome.runtime.sendMessage = ((msg: any, ...rest: any[]) => {
       if (msg && msg.type === "get_status") {
         return Promise.resolve({
-          config: {},
+          config: { allowlist: [] },
           memory: {
             source: "native_host",
             usedBytes: 3 * 1024 * MiB,
@@ -328,6 +365,10 @@ try {
   const formSleepBtn = formRow.getByRole("button", { name: "Sleep", exact: true });
   assert.ok(await formSleepBtn.isVisible(), "Form-protected tabs must still offer manual Sleep");
   assert.match((await formSleepBtn.getAttribute("title")) ?? "", /unsaved form edits will be lost/i);
+  await formSleepBtn.click();
+  assert.ok(await memPopup.getByRole("dialog").isVisible());
+  await memPopup.keyboard.press("Escape");
+  assert.ok(await memPopup.getByRole("dialog").isHidden());
   assert.match(await memPopup.locator("#memory-legend").innerText(), /Incognito\s+520 MB/);
   await memPopup.locator("#btn-breakdown").click();
   await memPopup.locator("#memory-breakdown").waitFor({ state: "visible" });

@@ -1,4 +1,4 @@
-import { createAsyncQueue, isHttpUrl, loadConfig, normalizeUrl } from "../shared/config.ts";
+import { SNAPSHOTS_STORAGE_KEY, createAsyncQueue, isHttpUrl, loadConfig, normalizeUrl } from "../shared/config.ts";
 import type {
   ActivityState,
   RestoreMode,
@@ -37,8 +37,6 @@ import {
   toTabSummary,
 } from "./tracker.ts";
 
-export const SNAPSHOTS_STORAGE_KEY = "tabCurb.sessionSnapshots";
-const UNPUBLISHED_MANUAL_IDS = "tabCurb.unpublishedManualIds";
 const LAST_WHOLE_SNAPSHOT_CACHE_KEY = "tabCurb.lastWholeSnapshotCache";
 export const MAX_SNAPSHOTS = 5;
 export const SNAPSHOT_INTERVAL_MS = 5 * 60 * 1000;
@@ -94,15 +92,8 @@ export async function loadSnapshots(): Promise<SessionSnapshot[]> {
 
 export function setSyncFolder(path: string | null) {
   return enqueueLocalSnapshotMutation(async () => {
-    if (path === null && await isFolderSyncOptedIn()) {
-      const manuals = (await loadSnapshots()).filter(s => s.trigger === "manual");
-      const published = await loadPublishedSnapshotIds(manuals);
-      // After opt-out the host cannot verify which local copies are safe to rotate.
-      await chrome.storage.local.set({ [UNPUBLISHED_MANUAL_IDS]: manuals.filter(s => !published.has(s.id)).map(s => s.id) });
-    }
     const status = await configureSyncFolder(path);
     await clearWholeSnapshotCheck();
-    if (status.ok && status.enabled) await chrome.storage.local.remove(UNPUBLISHED_MANUAL_IDS);
     return status;
   });
 }
@@ -110,7 +101,6 @@ export function setSyncFolder(path: string | null) {
 export async function clearSnapshots(): Promise<void> {
   await enqueueLocalSnapshotMutation(async () => {
     await chrome.storage.local.remove(SNAPSHOTS_STORAGE_KEY);
-    await chrome.storage.local.remove(UNPUBLISHED_MANUAL_IDS);
     await clearWholeSnapshotCheck();
   });
 }
@@ -172,11 +162,7 @@ async function removeLocalSnapshots(ids: Set<string>): Promise<boolean> {
   const local = await loadSnapshots();
   const remaining = local.filter(s => !ids.has(s.id));
   if (remaining.length === local.length) return false;
-  const saved = await chrome.storage.local.get(UNPUBLISHED_MANUAL_IDS);
-  const protectedIds = saved[UNPUBLISHED_MANUAL_IDS] as string[] | undefined;
-  const changes: Record<string, unknown> = { [SNAPSHOTS_STORAGE_KEY]: remaining };
-  if (protectedIds) changes[UNPUBLISHED_MANUAL_IDS] = protectedIds.filter(id => !ids.has(id));
-  await chrome.storage.local.set(changes);
+  await chrome.storage.local.set({ [SNAPSHOTS_STORAGE_KEY]: remaining });
   await clearWholeSnapshotCheck();
   return true;
 }
@@ -245,16 +231,10 @@ async function storeCapture(created: SessionSnapshot, existing: SessionSnapshot[
 
   // Offline manual captures have no other known copy until the current folder indexes them.
   const manual = existing.filter(s => s.trigger === "manual");
-  let protectedIds = new Set<string>();
-  if (manual.length) {
-    if (await isFolderSyncOptedIn()) {
-      const published = await loadPublishedSnapshotIds(manual);
-      protectedIds = new Set(manual.filter(s => !published.has(s.id)).map(s => s.id));
-    } else {
-      const saved = await chrome.storage.local.get(UNPUBLISHED_MANUAL_IDS);
-      protectedIds = new Set(saved[UNPUBLISHED_MANUAL_IDS] ?? []);
-    }
-  }
+  const published = manual.length && await isFolderSyncOptedIn()
+    ? await loadPublishedSnapshotIds(manual)
+    : new Set<string>();
+  const protectedIds = new Set(manual.filter(s => !published.has(s.id)).map(s => s.id));
   if (!created.complete || allowPartial) {
     const newestWhole = existing.find(s => s.complete);
     if (newestWhole) protectedIds.add(newestWhole.id);
@@ -462,14 +442,8 @@ export async function captureSessionSnapshot(
   ]);
 
   const cleanedLabel = options.label?.trim().slice(0, 80) || undefined;
-  const isAutomaticTrigger = trigger !== "manual";
   return enqueueLocalSnapshotMutation(async () => {
-    const stillAllowed = async (): Promise<boolean> => {
-      if (!(await isFolderSyncOptedIn())) return false;
-      if (isAutomaticTrigger && !(await loadConfig()).enableSessionSnapshots) return false;
-      return true;
-    };
-    if (!(await stillAllowed())) return null;
+    if (trigger !== "manual" && !(await isAutoSnapshotsActive())) return null;
 
     const activeDir = await getActiveSyncDir();
     const existing = await loadSnapshots();
@@ -504,7 +478,7 @@ export async function captureSessionSnapshot(
         }
       }
       // Re-check after async disk reads in case automatic snapshots or sync were disabled mid-flight.
-      if (!(await stillAllowed())) return null;
+      if (!(await isAutoSnapshotsActive())) return null;
     }
 
     const created: SessionSnapshot = {
@@ -523,7 +497,7 @@ export async function captureSessionSnapshot(
     };
 
     let saved = await storeCapture(created, existing);
-    if (!options.skipSync || !saved) {
+    if ((!options.skipSync || !saved) && await isFolderSyncOptedIn()) {
       if (await pushSnapshotToSync(created, now).catch(() => false)) saved = created;
     }
     if (!saved && trigger !== "manual") saved = await storeCapture(created, existing, true);
@@ -535,7 +509,7 @@ export async function captureSessionSnapshot(
       return saved;
     }
     if (trigger !== "manual") return null;
-    throw new Error("Not enough local space. Reconnect the backup folder or delete an older snapshot and try again.");
+    throw new Error("Not enough local space. Delete an older snapshot or connect a backup folder and try again.");
   });
 }
 
@@ -629,6 +603,14 @@ async function restoreTabsIntoWindow(
       if (typeof createdId === "number") {
         createdRecords.push({ id: createdId, url: item.url });
         if (item.kept) {
+          try {
+            await chrome.tabs.update(createdId, { autoDiscardable: false });
+          } catch (error) {
+            // Closing a tab during restore must not drop Keep for the rest of the session.
+            const open = await chrome.tabs.get(createdId).catch(() => null);
+            if (!open) continue;
+            console.warn("Chrome could not apply Keep during restore", { tabId: createdId, error });
+          }
           newlyKeptIds.push(createdId);
         }
         if (item.groupId !== undefined) {

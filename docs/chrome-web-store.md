@@ -46,7 +46,8 @@ TabCurb keeps Chrome fast and bounded in RAM without closing your tabs.
 What works out of the box:
 - Fast Chrome startup: discards unprotected background tabs immediately on startup so restored sessions stay light.
 - Automatic memory-pressure sleeping: puts idle or heavy background tabs to sleep when system memory drops below OS-calibrated thresholds.
-- Keyboard-first tab palette (Alt+Shift+K): search open and sleeping tabs, switch with Enter, keep important tabs awake, or sleep idle tabs in one click.
+- Open the palette with Alt+Shift+K or keep it in the side panel. Search tabs, protect a site, or put other tabs in this window to sleep.
+- Save your session in this browser and restore it from Settings without installing extra software.
 - Tab protections: never sleeps active, audible, pinned, kept, or allowlisted tabs. Optional page access also protects tabs with unsaved form edits, active screen sharing, or Picture-in-Picture, and an opt-in setting pauses sleeping during active HTTP uploads.
 
 Optional Local Companion (installed separately):
@@ -77,7 +78,9 @@ Paste the matching justification for each permission listed in the dashboard:
 - **`tabs`:**
   > Required to list open and sleeping tabs in the palette, discard inactive background tabs to free RAM, track tab recency, and restore saved session snapshots.
 - **`storage`:**
-  > Required to store user settings, tab activity timestamps across restarts, and transient session recovery state locally in the browser profile.
+  > Required to store user settings, tab activity timestamps across restarts, and saved sessions locally in the browser profile.
+- **`sidePanel`**
+  > Keeps the tab palette open while you switch tabs.
 - **`alarms`:**
   > Required to schedule periodic background memory checks every 30 seconds and automatic session snapshot intervals when Folder Sync is enabled.
 - **`system.memory`:**

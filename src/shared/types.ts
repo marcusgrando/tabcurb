@@ -179,6 +179,7 @@ export interface TabSummary {
   index?: number;
   groupId?: number;
   splitViewId?: number;
+  visibleSplit?: boolean;
   favIconUrl?: string;
 }
 
@@ -328,10 +329,11 @@ export interface StatusPayload {
 
 export type BackgroundMessage =
   | { type: "get_status"; includeTabs?: boolean }
-  | { type: "discard_tab"; tabId: number }
-  | { type: "toggle_keep_tab"; tabId: number }
+  | { type: "discard_tab"; tabId: number; confirmedUrl?: string }
+  | { type: "set_keep_tab"; tabId: number; kept: boolean }
   | { type: "close_tab"; tabId: number }
-  | { type: "discard_idle_now" }
+  | { type: "sleep_others"; windowId: number }
+  | { type: "protect_site"; tabId: number; host: string }
   | { type: "get_snapshots" }
   | { type: "get_snapshot_details"; id: string; relPath?: string }
   | { type: "capture_snapshot_now"; label?: string }

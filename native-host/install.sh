@@ -140,6 +140,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
     rm -f "$CONFIG_DIR"/{host.json,host.lock,update-state.json,update.lock}
   fi
   if [ ! -L "$APP_DIR" ]; then
+    if [ "$PLATFORM" = darwin ] && [ -d "$APP_DIR/TabCurb.app" ]; then
+      if [ -L "$APP_DIR/TabCurb.app" ] || ! codesign --verify --strict --deep \
+          -R='anchor apple generic and identifier "com.tabcurb.host" and certificate leaf[subject.OU] = "MY427949GW"' "$APP_DIR/TabCurb.app"; then
+        echo "Cannot verify TabCurb.app. Left the app folder untouched." >&2
+        exit 1
+      fi
+      rm -rf "$APP_DIR/TabCurb.app"
+    fi
     rm -f "$APP_DIR/tabcurb-host"
     remove_extension_files "$APP_DIR/extension"
   fi
@@ -257,12 +265,69 @@ json_escape() {
   printf '%s' "$s"
 }
 
+install_mac_app() {
+  local asset=TabCurb-macos.zip candidate="$TMP_DIR/TabCurb.app" app="$APP_DIR/TabCurb.app"
+  local requirement='anchor apple generic and identifier "com.tabcurb.host" and certificate leaf[subject.OU] = "MY427949GW" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+  curl -fsSL "$(release_url "$asset")" -o "$TMP_DIR/$asset"
+  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$asset" "$TMP_DIR/$asset"
+  ditto -x -k "$TMP_DIR/$asset" "$TMP_DIR"
+  if [ -L "$candidate" ] || ! codesign --verify --deep --strict --check-notarization -R="$requirement" "$candidate"; then
+    echo "TabCurb.app failed Developer ID or notarization verification." >&2
+    exit 1
+  fi
+  local version
+  version=$(plutil -extract CFBundleVersion raw "$candidate/Contents/Info.plist")
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+     [[ "$VERSION" != latest && "$VERSION" != "v$version" ]] ||
+     [[ "$("$candidate/Contents/MacOS/tabcurb-host" --version)" != "tabcurb-host $version" ]]; then
+    echo "Unexpected TabCurb.app version." >&2
+    exit 1
+  fi
+  BIN_PATH="$app/Contents/MacOS/tabcurb-host"
+  if [ -L "$app" ]; then
+    echo "Refusing to replace a linked TabCurb.app." >&2
+    exit 1
+  fi
+  if [ -e "$app" ]; then
+    codesign --verify --deep --strict -R="$requirement" "$app"
+    # Reconnecting a second browser must not downgrade a newer Sparkle installation.
+    local installed
+    installed=$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")
+    if [[ "$(printf '%s\n' "$installed" "$version" | sort -t . -k1,1n -k2,2n -k3,3n | tail -1)" = "$installed" ]]; then
+      return
+    fi
+    mv "$app" "$TMP_DIR/previous.app"
+  fi
+  if ! mv "$candidate" "$app"; then
+    if [ -d "$TMP_DIR/previous.app" ]; then
+      mv "$TMP_DIR/previous.app" "$app" || { echo "Recover the previous app from $TMP_DIR" >&2; TMP_DIR=""; }
+    fi
+    exit 1
+  fi
+}
+
 download_prebuilt() {
   local asset="tabcurb-host-${PLATFORM}-${ARCH_NAME}"
-  TMP_DIR="$(mktemp -d)"
+  if [ "$PLATFORM" = darwin ]; then
+    APP_DIR="$HOME/Library/Application Support/TabCurb"
+    if [ -L "$APP_DIR" ]; then
+      echo "Refusing to install into a linked TabCurb directory." >&2
+      exit 1
+    fi
+    mkdir -p "$APP_DIR"
+    TMP_DIR="$(mktemp -d "$APP_DIR/.install.XXXXXXXX")"
+  else
+    TMP_DIR="$(mktemp -d)"
+  fi
 
   echo "Downloading release checksums..."
   curl -fsSL "$(release_url SHA256SUMS.txt)" -o "$TMP_DIR/SHA256SUMS.txt"
+
+  if [ "$PLATFORM" = darwin ] && [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 12 ] &&
+     { [ "$VERSION" != latest ] || grep -q ' TabCurb-macos\.zip$' "$TMP_DIR/SHA256SUMS.txt"; }; then
+    install_mac_app
+    return
+  fi
 
   echo "Downloading ${asset} from GitHub Releases..."
   curl -fsSL "$(release_url "$asset")" -o "$TMP_DIR/tabcurb-host"
@@ -321,6 +386,11 @@ if [ "$REGISTERED" -eq 0 ]; then
   mkdir -p "$DIR"
   write_native_manifest "$DIR/com.tabcurb.host.json" "$BIN_PATH" "$ESCAPED_BIN_PATH" "$EXT_ID"
   echo "Registered native host manifest at $DIR/com.tabcurb.host.json"
+fi
+
+if [ "$PLATFORM" = darwin ] && [ "$BIN_PATH" != "$BIN_DIR/tabcurb-host" ]; then
+  # Retire the two legacy paths only after every browser registration succeeds.
+  rm -f "$BIN_DIR/tabcurb-host" "$APP_DIR/tabcurb-host"
 fi
 
 if [ "$RUN_TEST" -eq 1 ]; then

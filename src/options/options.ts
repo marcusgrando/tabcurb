@@ -518,7 +518,7 @@ function renderCompanionInstructions(os: HostOs): void {
       makeEl("kbd", "Cmd+V"),
       ", press ",
       makeEl("kbd", "Return"),
-      ", and wait a few seconds until it prints “Registered”.",
+      ". This installs TabCurb.app for your account and enables automatic updates. Wait for “Registered”.",
     );
     uninstallTerminalStep.replaceChildren(
       "Open ",
@@ -536,7 +536,7 @@ function renderCompanionInstructions(os: HostOs): void {
       ". It removes the helper binary, local settings, and browser registrations.",
     );
     systemNativeHint.textContent =
-      "Optional helper for exact Chrome RAM limits and Folder Sync. Copy the command below, paste it into Terminal (Cmd+Space, type Terminal), press Return, then click Enable and Test.";
+      "TabCurb.app provides exact Chrome RAM limits and Folder Sync. Run the command in Terminal to install it with automatic updates, then click Enable and Test.";
     return;
   }
   if (os === "windows") {
@@ -625,21 +625,27 @@ function setStepDone(stepEl: HTMLElement, stepNumber: string, done: boolean): vo
   if (badge) badge.textContent = done ? "\u2713" : stepNumber;
 }
 
+function needsMacMigration(): boolean {
+  return detectHostOs() === "mac" && hasNativePerm && Boolean(lastSyncStatus?.hostConnected) &&
+    !lastSyncStatus?.supportsSparkle && !lastSyncStatus?.hostOutdated;
+}
+
 function renderSetupCard(): void {
   setupCardEl.classList.toggle("hidden", !setupVisible);
   if (!setupVisible) return;
 
   const isChromeOs = detectHostOs() === "chromeos";
   const companionReady = !isChromeOs && hasNativePerm && Boolean(lastSyncStatus?.hostConnected) && !lastSyncStatus?.hostOutdated;
-  setStepDone(setupStepNative, "1", companionReady);
-  setupNativeGuide.classList.toggle("hidden", companionReady || isChromeOs);
-  setupNativeActions.classList.toggle("hidden", companionReady || isChromeOs);
-  btnSetupNative.classList.toggle("hidden", companionReady || isChromeOs);
+  const migrated = companionReady && !needsMacMigration();
+  setStepDone(setupStepNative, "1", migrated);
+  setupNativeGuide.classList.toggle("hidden", migrated || isChromeOs);
+  setupNativeActions.classList.toggle("hidden", migrated || isChromeOs);
+  btnSetupNative.classList.toggle("hidden", migrated || isChromeOs);
   if (isChromeOs) {
     setupNativeStatus.textContent =
       "Not available on ChromeOS. ChromeOS already puts tabs to sleep under memory pressure on its own.";
     setupNativeStatus.className = "status-text";
-  } else if (companionReady) {
+  } else if (migrated) {
     const versionPart = lastSyncStatus?.hostVersion ? `v${lastSyncStatus.hostVersion}` : "connected";
     const ramPart = lastMemory?.source === "native_host" ? ` · Chrome ${formatGb(lastMemory.usedBytes)}` : "";
     setupNativeStatus.textContent = `Connected (${versionPart}${ramPart}).`;
@@ -648,6 +654,10 @@ function renderSetupCard(): void {
     btnSetupNative.textContent = "Retry";
     setupNativeStatus.textContent = setupNativeError;
     setupNativeStatus.className = "status-text err";
+  } else if (needsMacMigration()) {
+    btnSetupNative.textContent = "Test connection";
+    setupNativeStatus.textContent = "Connected. Run the command once to enable automatic updates. Your settings and backups stay in place.";
+    setupNativeStatus.className = "status-text";
   } else if (lastSyncStatus?.hostOutdated) {
     btnSetupNative.textContent = "Retry";
     setupNativeStatus.textContent =
@@ -756,6 +766,11 @@ function renderNativeStatus(): void {
   }
   if (lastSyncStatus?.hostConnected) {
     const versionPart = lastSyncStatus.hostVersion ? `v${lastSyncStatus.hostVersion}` : "connected";
+    if (needsMacMigration()) {
+      nativeStatus.textContent = `Connected (${versionPart}). Run the command above once to switch to TabCurb.app and enable automatic updates.`;
+      nativeStatus.className = "status-text";
+      return;
+    }
     if (lastSyncStatus.hostOutdated) {
       nativeStatus.textContent =
         lastSyncStatus.lastError ??
@@ -1564,6 +1579,9 @@ async function init(): Promise<void> {
   renderUpdateCheckStatus(status);
   // Load sync status and device identity before rendering snapshots so ownership and grouping are accurate.
   await Promise.all([refreshPermissionsUI(), refreshSyncUI()]);
+  if (storedSetup[SETUP_PENDING_KEY] === undefined && needsMacMigration()) {
+    setupVisible = true;
+  }
   await refreshSnapshotsUI();
   renderSetupCard();
 }
@@ -2015,7 +2033,7 @@ btnSyncPick.addEventListener("click", async () => {
 btnSetupDismiss.addEventListener("click", async () => {
   setupVisible = false;
   setupCardEl.classList.add("hidden");
-  await chrome.storage.local.remove(SETUP_PENDING_KEY);
+  await chrome.storage.local.set({ [SETUP_PENDING_KEY]: false });
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {

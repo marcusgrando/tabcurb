@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "tabcurb-host"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "cap-fs-ext",
  "cap-std",

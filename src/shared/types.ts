@@ -281,6 +281,7 @@ export interface SyncStatus {
   hostVersion?: string | null;
   supportsDeviceManagement?: boolean;
   supportsUninstall?: boolean;
+  supportsSparkle?: boolean;
   enabled: boolean;
   syncDir: string | null;
   writable: boolean;

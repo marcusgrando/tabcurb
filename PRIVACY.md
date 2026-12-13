@@ -25,7 +25,11 @@ Session snapshots are gated on Folder Sync. If you install the optional Local Co
 - **Remote deletions** leave a file named `snapshots/deleted-<id>.json` in the original device’s folder. It contains only the snapshot ID. It stays there so a cached copy cannot bring the snapshot back. Anyone with write access to your sync folder can create a deletion record.
 - **Extension settings** include your configuration and domain allowlist in `config-v2.json`.
 
-TabCurb makes no telemetry, analytics, or user-data requests. Chrome Web Store and enterprise-managed installs make zero outbound network requests from the extension because Chrome or your administrator handles extension updates. On unpacked developer installs, when automatic update checks are enabled (default, configurable in Settings), the extension makes one read-only request per day to `https://api.github.com/repos/marcusgrando/tabcurb/releases/latest` using an ETag header to check the latest release tag. If you install the optional prebuilt Local Companion (`tabcurb-host`), after responding to Chrome it checks `https://github.com/marcusgrando/tabcurb/releases/latest` at most once every 5 minutes in a detached background process and, when a newer release exists, downloads `SHA256SUMS.txt` and the matching binary from GitHub Releases, verifies the SHA-256 checksum and `--version` output, and replaces the binary atomically (local `--from-source` builds never auto-update. Set `TABCURB_NO_AUTO_UPDATE=1` to disable on prebuilt binaries). No personal data, extension settings, or browsing information is ever sent. If you choose a folder managed by an OS cloud client (such as iCloud Drive, Google Drive, OneDrive, Dropbox, or Syncthing), that provider replicates those files according to your own account settings and privacy policy. Each Chrome profile opts in independently via its own `deviceId`.
+Chrome or your administrator handles extension updates for Chrome Web Store and enterprise installs. Unpacked developer installs can check `https://api.github.com/repos/marcusgrando/tabcurb/releases/latest` once a day. Settings lets you turn this off.
+
+The optional Companion checks for updates separately. On macOS, TabCurb.app uses Sparkle to request the signed feed at `https://github.com/marcusgrando/tabcurb/releases/download/sparkle/appcast.xml` and download updates from GitHub Releases. On Linux and Windows, the Companion checks `https://github.com/marcusgrando/tabcurb/releases/latest` at most once every five minutes after use. Update requests disclose the network address and HTTP user agent to GitHub. They include no tabs, browsing history, backups or profile identifiers. Source builds never check for updates. Set `TABCURB_NO_AUTO_UPDATE=1` in the Companion environment to disable checks.
+
+If you choose a folder managed by a cloud client, that provider replicates files under your account settings and its privacy policy. Each Chrome profile opts in independently through its own `deviceId`.
 
 ## Permissions
 
@@ -50,7 +54,7 @@ TabCurb uses `"incognito": "spanning"`, which Chrome keeps disabled by default. 
 
 ## Third Parties
 
-TabCurb includes no analytics, crash reporters, or third-party SDKs. Chrome Web Store and enterprise-managed installs make no outbound network requests from the extension itself. Unpacked developer installs make only the optional daily check to GitHub Releases (`api.github.com`), which can be turned off in Settings. If the optional prebuilt Local Companion binary is installed, it checks `github.com/marcusgrando/tabcurb/releases/latest` at most once every 5 minutes to keep itself up to date (local `--from-source` builds never auto-update. Opt out on prebuilt binaries with `TABCURB_NO_AUTO_UPDATE=1`).
+TabCurb includes no analytics or crash reporters. The macOS Companion includes the open-source Sparkle framework for updates. System profiling is off. GitHub hosts the update files. Apple verifies the Developer ID signature and notarization through macOS security services.
 
 ## Contact
 

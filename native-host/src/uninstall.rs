@@ -7,6 +7,8 @@ use std::path::PathBuf;
 pub struct UninstallTargets {
     pub files: Vec<PathBuf>,
     pub dirs: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    app_bundle: Option<PathBuf>,
     #[cfg(target_os = "windows")]
     pub registry_keys: Vec<String>,
     #[cfg(target_os = "windows")]
@@ -98,6 +100,11 @@ fn collect_targets() -> Result<UninstallTargets, String> {
         }
         let app = home.join("Library/Application Support/TabCurb");
         if !app.is_symlink() {
+            let bundle = app.join("TabCurb.app");
+            let exe = env::current_exe().map_err(|e| format!("locate running companion: {e}"))?;
+            if !bundle.is_symlink() && bundle.join("Contents/MacOS/tabcurb-host") == exe {
+                targets.app_bundle = Some(bundle);
+            }
             targets.files.push(app.join("tabcurb-host"));
             targets.add_extension(app.join("extension"));
             targets.add_config(app);
@@ -166,6 +173,25 @@ fn collect_targets() -> Result<UninstallTargets, String> {
 
 fn execute_uninstall(targets: &UninstallTargets) -> UninstallReport {
     let mut report = UninstallReport::default();
+
+    #[cfg(target_os = "macos")]
+    if let Some(app) = &targets.app_bundle {
+        // An extra user file inside the bundle invalidates its seal. Preserve it on disk.
+        let verified = std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "--deep", "-R=identifier \"com.tabcurb.host\""])
+            .arg(app)
+            .output();
+        match verified {
+            Ok(output) if output.status.success() => match fs::remove_dir_all(app) {
+                Ok(()) => report.removed.push(app.display().to_string()),
+                Err(err) => report.warnings.push(format!("remove {}: {err}", app.display())),
+            },
+            Ok(output) => report.warnings.push(format!(
+                "keeping {}: {}", app.display(), String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(err) => report.warnings.push(format!("verify {}: {err}", app.display())),
+        }
+    }
 
     for path in &targets.files {
         match fs::remove_file(path) {
@@ -328,6 +354,8 @@ mod tests {
                 root.join("does-not-exist"),
             ],
             dirs: vec![root.join("missing-dir")],
+            #[cfg(target_os = "macos")]
+            app_bundle: None,
             #[cfg(target_os = "windows")]
             registry_keys: Vec::new(),
             #[cfg(target_os = "windows")]

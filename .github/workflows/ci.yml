@@ -52,3 +52,13 @@ jobs:
           else
             ./native-host/target/release/tabcurb-host --once
           fi
+      - name: Test macOS migration and signed Sparkle packages
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUSTFLAGS: "-D warnings"
+        run: |
+          bash scripts/macos/sparkle.sh "$RUNNER_TEMP/sparkle"
+          TABCURB_UPDATE_REPO=example/tabcurb cargo build --manifest-path native-host/Cargo.toml
+          bash tests/macos-companion.sh native-host/target/debug/tabcurb-host
+          bash tests/macos-package.sh "$RUNNER_TEMP/sparkle" native-host/target/debug/tabcurb-host

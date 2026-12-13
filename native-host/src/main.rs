@@ -402,15 +402,25 @@ fn handle_request_with_flags(payload: &str) -> (String, bool) {
     }
 }
 
+fn companion_capabilities() -> Vec<&'static str> {
+    let mut capabilities = vec!["folder_sync", "expected_dir", "manage_devices", "uninstall_host"];
+    if updater::sparkle_bundle().is_some() {
+        capabilities.push("sparkle");
+    }
+    capabilities
+}
+
 fn dispatch_request(req: NativeRequest) -> Result<serde_json::Value, String> {
     match req.cmd.as_str() {
         "ping" => {
             let status = sync::get_sync_status(req.device_id.as_deref());
+            let mut capabilities = vec!["chrome_memory", "tab_memory", "memory_breakdown"];
+            capabilities.extend(companion_capabilities());
             Ok(json!({
                 "ok": true,
                 "version": HOST_VERSION,
                 "platform": env::consts::OS,
-                "capabilities": ["chrome_memory", "tab_memory", "memory_breakdown", "folder_sync", "expected_dir", "manage_devices", "uninstall_host"],
+                "capabilities": capabilities,
                 "syncEnabled": status.enabled,
                 "syncDir": status.sync_dir,
                 "hostname": status.hostname,
@@ -490,7 +500,7 @@ fn sync_status_json(status: sync::SyncStatus) -> serde_json::Value {
     json!({
         "ok": true,
         "enabled": status.enabled,
-        "capabilities": ["folder_sync", "expected_dir", "manage_devices", "uninstall_host"],
+        "capabilities": companion_capabilities(),
         "version": HOST_VERSION,
         "syncDir": status.sync_dir,
         "writable": status.writable,

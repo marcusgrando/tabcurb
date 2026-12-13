@@ -346,9 +346,10 @@ try {
   const setupMockPage = await context.newPage();
   trackErrors(setupMockPage);
   await setupMockPage.addInitScript(() => {
-    let attempts = 0;
-    let connected = false;
-    let grantedNative = false;
+    const legacy = new URLSearchParams(location.search).has("legacy");
+    let attempts = legacy ? 2 : 0;
+    let connected = legacy;
+    let grantedNative = legacy;
     Object.defineProperty(navigator, "userAgent", {
       value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36",
       configurable: true,
@@ -390,7 +391,8 @@ try {
           enabled: false,
           syncDir: null,
           hostConnected: connected && grantedNative,
-          hostVersion: connected && grantedNative ? "0.12.0" : null,
+          hostVersion: connected && grantedNative ? "0.13.2" : null,
+          supportsSparkle: attempts >= 3,
           supportsUninstall: connected && grantedNative,
           hostOutdated: false,
           writable: false,
@@ -421,10 +423,21 @@ try {
   assert.ok(await setupMockPage.locator("#setup-native-guide").isVisible());
   assert.equal(await setupMockPage.locator("#btn-setup-native").innerText(), "Retry");
   await setupMockPage.locator("#btn-setup-native").click();
+  await setupMockPage.locator("#setup-native-status").filter({ hasText: /automatic updates/i }).waitFor({ timeout: 3000 });
+  assert.ok(await setupMockPage.locator("#setup-native-guide").isVisible(), "An old Mac host needs one guided migration");
+  await setupMockPage.evaluate(() => chrome.storage.local.remove("tabCurb.setupPending"));
+  await setupMockPage.goto(new URL("options.html?legacy=1", worker.url()).href);
+  await setupMockPage.locator("#setup-native-guide").waitFor({ state: "visible", timeout: 3000 });
+  await setupMockPage.locator("#btn-setup-dismiss").click();
+  await setupMockPage.reload();
+  await setupMockPage.locator("#native-status").filter({ hasText: /automatic updates/i }).waitFor({ state: "attached", timeout: 3000 });
+  assert.ok(await setupMockPage.locator("#setup-card").isHidden(), "Dismissed Mac migration should stay hidden");
+  await setupMockPage.goto(new URL("options.html?legacy=1&setup=1", worker.url()).href);
+  await setupMockPage.locator("#btn-setup-native").click();
   await setupMockPage.locator("#setup-native-status.ok").waitFor({ state: "visible" });
   assert.ok(await setupMockPage.locator("#setup-native-guide").isHidden(), "Install guide must hide once companion connects");
   assert.ok(await setupMockPage.locator("#btn-setup-native").isHidden());
-  assert.match(await setupMockPage.locator("#setup-native-status").innerText(), /Connected \(v0\.12\.0/);
+  assert.match(await setupMockPage.locator("#setup-native-status").innerText(), /Connected \(v0\.13\.2/);
   await setupMockPage.locator("#btn-uninstall-all").click();
   await setupMockPage.locator("#uninstall-confirm").waitFor({ state: "visible" });
   assert.match(await setupMockPage.locator("#uninstall-confirm-note").innerText(), /Local Companion.*Chrome extension/i);

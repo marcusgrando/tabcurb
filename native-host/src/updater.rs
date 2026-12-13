@@ -103,7 +103,25 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+const SPARKLE_CLI: &str = "Contents/Helpers/TabCurb Updater.app/Contents/MacOS/sparkle";
+
+pub fn sparkle_bundle() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") || configured_update_repo().is_none() {
+        return None;
+    }
+    let exe = env::current_exe().ok()?;
+    if !exe.ends_with("TabCurb.app/Contents/MacOS/tabcurb-host") {
+        return None;
+    }
+    let bundle = exe.ancestors().nth(3)?;
+    bundle.join(SPARKLE_CLI).is_file().then(|| bundle.to_owned())
+}
+
 fn auto_update_disabled() -> bool {
+    // The standalone Mac binary cannot bootstrap Sparkle. Only Quick setup installs the app.
+    if cfg!(target_os = "macos") && sparkle_bundle().is_none() {
+        return true;
+    }
     match env::var("TABCURB_NO_AUTO_UPDATE") {
         Ok(val) => matches!(
             val.trim().to_ascii_lowercase().as_str(),
@@ -774,7 +792,25 @@ pub fn maybe_schedule_self_update() {
 }
 
 pub fn run_self_update(current_version: &str) {
-    let _ = run_self_update_inner(current_version);
+    if let Err(error) = run_self_update_inner(current_version) {
+        eprintln!("Companion update failed: {error}");
+    }
+}
+
+fn update_with_sparkle() -> Result<(), String> {
+    let bundle = sparkle_bundle().ok_or("missing Sparkle updater")?;
+    // Let active native messaging calls finish. Sparkle owns the signed feed and the swap.
+    let status = Command::new(bundle.join(SPARKLE_CLI))
+        .arg(&bundle)
+        .args(["--defer-install", "--user-agent-name", "TabCurb"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .map_err(|e| format!("start Sparkle: {e}"))?;
+    match status.code() {
+        Some(0 | 4) => Ok(()), // 4 means no update is available.
+        _ => Err(format!("Sparkle exited with {status}")),
+    }
 }
 
 fn record_check_if_due(dir: &Path, now_secs: u64) -> Result<Option<UpdateState>, String> {
@@ -813,6 +849,10 @@ fn run_self_update_inner(current_version: &str) -> Result<(), String> {
     let Some(mut state) = record_check_if_due(&dir, now_secs)? else {
         return Ok(());
     };
+
+    if cfg!(target_os = "macos") {
+        return update_with_sparkle();
+    }
 
     let Some(asset) = release_asset_name(env::consts::OS, env::consts::ARCH) else {
         return Ok(());

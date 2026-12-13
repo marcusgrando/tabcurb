@@ -39,7 +39,9 @@ Chrome does not allow extensions to read exact browser process memory or keep ba
 - **Exact Chrome & Per-Tab RAM:** Reads Chrome's actual OS process memory (`phys_footprint` on macOS, PSS/RSS on Linux, Working Set and per-renderer Private Bytes on Windows) and attributes each renderer process to its open tabs.
 - **Automatic Folder Sync:** Writes conflict-free session snapshots directly to your iCloud Drive, Google Drive, OneDrive, Dropbox, or Syncthing folder in the background without an external server or cloud account.
 
-Once installed, `tabcurb-host` stays local and updates itself automatically from GitHub Releases (checked at most once every 5 minutes after normal calls, verified by SHA-256 checksums, opt-out via `TABCURB_NO_AUTO_UPDATE=1`). On ChromeOS, the Local Companion is not needed because ChromeOS manages tab memory under pressure on its own.
+On macOS 12 or later, Quick setup installs **TabCurb.app** for your account and enables automatic updates. If you already have the standalone Companion, run the command in **Settings → System → Local Companion** once, then test the connection. Your settings, browser permissions and backups stay in place. Sparkle verifies signed updates and installs them after the Companion exits.
+
+Linux and Windows use GitHub’s Latest release. During the Mac migration, Latest stays at `v0.12.1`. Use the command in Settings to install the version that matches your extension. Set `TABCURB_NO_AUTO_UPDATE=1` in the host environment to disable automatic updates. ChromeOS handles memory pressure without the Companion.
 
 ## Uninstall
 

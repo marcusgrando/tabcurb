@@ -203,6 +203,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
     rm -f "$CONFIG_DIR"/{host.json,host.lock,update-state.json,update.lock}
   fi
   if [ ! -L "$APP_DIR" ]; then
+    if [ "$PLATFORM" = darwin ] && [ -d "$APP_DIR/TabCurb.app" ]; then
+      if [ -L "$APP_DIR/TabCurb.app" ] || ! codesign --verify --strict --deep \
+          -R='anchor apple generic and identifier "com.tabcurb.host" and certificate leaf[subject.OU] = "MY427949GW"' "$APP_DIR/TabCurb.app"; then
+        echo "Cannot verify TabCurb.app. Left the app folder untouched." >&2
+        exit 1
+      fi
+      rm -rf "$APP_DIR/TabCurb.app"
+    fi
     rm -f "$APP_DIR/tabcurb-host"
     remove_extension_files "$APP_DIR/extension"
   fi
@@ -316,13 +324,6 @@ CANON_EXT_DIR="$(cd "$EXT_DIR" && pwd -P)"
 EXT_ID="$(compute_extension_id "$CANON_EXT_DIR")"
 ok "Extension installed to $CANON_EXT_DIR"
 
-HOST_ASSET="tabcurb-host-${PLATFORM}-${ARCH_NAME}"
-step "2/4" "Installing Local Companion (${HOST_ASSET})..."
-curl -fsSL "$(release_url "$HOST_ASSET")" -o "$TMP_DIR/tabcurb-host"
-verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$HOST_ASSET" "$TMP_DIR/tabcurb-host"
-install -m 755 "$TMP_DIR/tabcurb-host" "$BIN_PATH"
-ok "Local Companion installed to $BIN_PATH"
-
 json_escape() {
   local s="$1"
   s="${s//\\/\\\\}"
@@ -357,31 +358,49 @@ write_native_manifest() {
 EOF
 }
 
-step "3/4" "Registering Local Companion with browsers..."
-ESCAPED_BIN_PATH="$(json_escape "$BIN_PATH")"
-REGISTERED_LIST=""
-for i in "${!HOST_DIRS[@]}"; do
-  DIR="${HOST_DIRS[$i]}"
-  LABEL="${HOST_LABELS[$i]}"
-  PARENT_DIR="$(dirname "$DIR")"
-  if [ -d "$PARENT_DIR" ]; then
+if [ "$PLATFORM" = darwin ] && [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 12 ] &&
+   { [ "$VERSION" != latest ] || grep -q ' TabCurb-macos\.zip$' "$TMP_DIR/SHA256SUMS.txt"; }; then
+  step "2/4" "Downloading the macOS installer..."
+  installer=tabcurb-install-macos.sh
+  curl -fsSL "$(release_url "$installer")" -o "$TMP_DIR/$installer"
+  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$installer" "$TMP_DIR/$installer"
+  step "3/4" "Installing and registering TabCurb.app..."
+  TABCURB_REPO="$REPO" TABCURB_VERSION="$VERSION" bash "$TMP_DIR/$installer" --yes "$EXT_ID"
+  BIN_PATH="$APP_DIR/TabCurb.app/Contents/MacOS/tabcurb-host"
+else
+  HOST_ASSET="tabcurb-host-${PLATFORM}-${ARCH_NAME}"
+  step "2/4" "Installing Local Companion (${HOST_ASSET})..."
+  curl -fsSL "$(release_url "$HOST_ASSET")" -o "$TMP_DIR/tabcurb-host"
+  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$HOST_ASSET" "$TMP_DIR/tabcurb-host"
+  install -m 755 "$TMP_DIR/tabcurb-host" "$BIN_PATH"
+  ok "Local Companion installed to $BIN_PATH"
+
+  step "3/4" "Registering Local Companion with browsers..."
+  ESCAPED_BIN_PATH="$(json_escape "$BIN_PATH")"
+  REGISTERED_LIST=""
+  for i in "${!HOST_DIRS[@]}"; do
+    DIR="${HOST_DIRS[$i]}"
+    LABEL="${HOST_LABELS[$i]}"
+    PARENT_DIR="$(dirname "$DIR")"
+    if [ -d "$PARENT_DIR" ]; then
+      mkdir -p "$DIR"
+      write_native_manifest "$DIR/com.tabcurb.host.json" "$BIN_PATH" "$ESCAPED_BIN_PATH" "$EXT_ID"
+      if [ -z "$REGISTERED_LIST" ]; then
+        REGISTERED_LIST="$LABEL"
+      else
+        REGISTERED_LIST="$REGISTERED_LIST, $LABEL"
+      fi
+    fi
+  done
+
+  if [ -z "$REGISTERED_LIST" ]; then
+    DIR="${HOST_DIRS[0]}"
     mkdir -p "$DIR"
     write_native_manifest "$DIR/com.tabcurb.host.json" "$BIN_PATH" "$ESCAPED_BIN_PATH" "$EXT_ID"
-    if [ -z "$REGISTERED_LIST" ]; then
-      REGISTERED_LIST="$LABEL"
-    else
-      REGISTERED_LIST="$REGISTERED_LIST, $LABEL"
-    fi
+    REGISTERED_LIST="${HOST_LABELS[0]} (default)"
   fi
-done
-
-if [ -z "$REGISTERED_LIST" ]; then
-  DIR="${HOST_DIRS[0]}"
-  mkdir -p "$DIR"
-  write_native_manifest "$DIR/com.tabcurb.host.json" "$BIN_PATH" "$ESCAPED_BIN_PATH" "$EXT_ID"
-  REGISTERED_LIST="${HOST_LABELS[0]} (default)"
+  ok "Registered for $REGISTERED_LIST (Extension ID: $EXT_ID)"
 fi
-ok "Registered for $REGISTERED_LIST (Extension ID: $EXT_ID)"
 
 step "4/4" "Verifying Local Companion..."
 if SELF_TEST_OUT="$("$BIN_PATH" --once 2>&1)"; then

@@ -28,7 +28,7 @@ jobs:
       - name: Verify release tag matches manifest, package, and companion versions
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
-          bun -e '
+          bun - <<'JS'
             const manifest = await Bun.file("manifest.json").json();
             const pkg = await Bun.file("package.json").json();
             const cargo = await Bun.file("native-host/Cargo.toml").text();
@@ -47,7 +47,7 @@ jobs:
               console.error(`Tag ${process.env.GITHUB_REF_NAME} does not match manifest.json version ${expectedTag}.`);
               process.exit(1);
             }
-          '
+          JS
       - run: bun run typecheck
       - run: bun test
       - run: bun run package
@@ -98,7 +98,11 @@ jobs:
           cargo build --release --target x86_64-apple-darwin --manifest-path native-host/Cargo.toml
           cp native-host/target/aarch64-apple-darwin/release/tabcurb-host tabcurb-host-darwin-arm64
           cp native-host/target/x86_64-apple-darwin/release/tabcurb-host tabcurb-host-darwin-x86_64
-      - name: Sign and notarize macOS companion binaries
+      - name: Build Sparkle CLI for Intel and Apple silicon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/macos/sparkle.sh "$RUNNER_TEMP/sparkle"
+      - name: Sign and notarize the macOS app and standalone companions
         shell: bash
         env:
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
@@ -106,22 +110,15 @@ jobs:
           APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          set_count=0
-          for var in APPLE_CERT_P12_BASE64 APPLE_CERT_PASSWORD APPLE_NOTARY_KEY_P8_BASE64 APPLE_NOTARY_KEY_ID; do
-            if [ -n "${!var:-}" ]; then
-              set_count=$((set_count + 1))
+          for var in APPLE_CERT_P12_BASE64 APPLE_CERT_PASSWORD APPLE_NOTARY_KEY_P8_BASE64 APPLE_NOTARY_KEY_ID SPARKLE_PRIVATE_KEY; do
+            if [ -z "${!var:-}" ]; then
+              echo "Missing signing secret: $var" >&2
+              exit 1
             fi
           done
-          if [ "$set_count" -eq 0 ] && [ -z "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
-            echo "::notice::Apple signing/notarization secrets are not configured; skipping macOS signing and notarization."
-            exit 0
-          fi
-          if [ "$set_count" -ne 4 ]; then
-            echo "Error: partial Apple signing/notarization secrets detected; set APPLE_CERT_P12_BASE64, APPLE_CERT_PASSWORD, APPLE_NOTARY_KEY_P8_BASE64, and APPLE_NOTARY_KEY_ID together." >&2
-            exit 1
-          fi
 
           TEMP_DIR="$(mktemp -d)"
           KEYCHAIN="$TEMP_DIR/tabcurb-signing.keychain-db"
@@ -208,6 +205,16 @@ jobs:
 
           mkdir -p "$NOTARY_STAGE"
           cp tabcurb-host-darwin-arm64 tabcurb-host-darwin-x86_64 "$NOTARY_STAGE/"
+          SDK="$RUNNER_TEMP/sparkle"
+          APP="$NOTARY_STAGE/TabCurb.app"
+          VERSION=$(jq -er .version manifest.json)
+          lipo -create tabcurb-host-darwin-arm64 tabcurb-host-darwin-x86_64 -output "$TEMP_DIR/tabcurb-host"
+          KEYCHAIN="$KEYCHAIN" bash scripts/macos/package.sh "$SDK" "$TEMP_DIR/tabcurb-host" "$APP" "$VERSION" "$SIGN_ID"
+          if [ "$(plutil -extract SUPublicEDKey raw "$APP/Contents/Info.plist")" != "$(cat scripts/macos/sparkle.pub)" ]; then
+            echo "Sparkle signing key does not match the public key shipped to existing users." >&2
+            exit 1
+          fi
+          codesign --verify --strict --deep -R='anchor apple generic and identifier "com.tabcurb.host" and certificate leaf[subject.OU] = "MY427949GW"' "$APP"
           ditto -c -k --norsrc "$NOTARY_STAGE" "$NOTARY_ZIP"
 
           NOTARY_ARGS=(
@@ -239,6 +246,12 @@ jobs:
             fi
             exit 1
           fi
+          xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
+          spctl --assess --type execute --verbose "$APP"
+          bash scripts/macos/archive.sh "$SDK" "$APP" "$VERSION"
+          cp "$NOTARY_STAGE/TabCurb-macos.zip" "$NOTARY_STAGE/appcast.xml" .
+          cp native-host/install.sh tabcurb-install-macos.sh
           NOTARIZED=1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -246,6 +259,9 @@ jobs:
           path: |
             tabcurb-host-darwin-arm64
             tabcurb-host-darwin-x86_64
+            TabCurb-macos.zip
+            appcast.xml
+            tabcurb-install-macos.sh
 
   build-host-windows:
     runs-on: windows-latest
@@ -274,6 +290,7 @@ jobs:
             tabcurb-host-windows-x86.exe
 
   publish-release:
+    concurrency: tabcurb-release
     needs: [build-extension, build-host-linux, build-host-macos, build-host-windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -287,15 +304,32 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd release-assets
-          sha256sum * > SHA256SUMS.txt
+          sha256sum -- * > SHA256SUMS.txt
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-assets/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "TabCurb ${GITHUB_REF_NAME}" \
-            --generate-notes
+          set -euo pipefail
+          if unpublished=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease'); then
+            # A failed feed upload can be retried only with the original signed artifacts.
+            if [ "$unpublished" != false ] || ! gh release download "$GITHUB_REF_NAME" \
+                --repo "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -O - | cmp - release-assets/SHA256SUMS.txt; then
+              echo "Cannot reuse $GITHUB_REF_NAME. Expected a published release with matching checksums." >&2
+              exit 1
+            fi
+          else
+            # Legacy Mac hosts run a quarantined temporary executable when Latest moves.
+            gh release create "$GITHUB_REF_NAME" release-assets/* --latest=false \
+              --repo "$GITHUB_REPOSITORY" --title "TabCurb $GITHUB_REF_NAME" --generate-notes
+          fi
+          if gh release view sparkle --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload sparkle release-assets/appcast.xml --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create sparkle release-assets/appcast.xml --prerelease --latest=false \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "TabCurb macOS update feed" \
+              --notes "Sparkle reads this signed feed to update TabCurb.app."
+          fi
 
   publish-chrome-web-store:
     needs: [build-extension, publish-release]
@@ -332,8 +366,8 @@ jobs:
           fi
           echo "Verifying published GitHub Release and companion installers for ${TAG}..."
           RELEASE_JSON="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft,isPrerelease,assets)"
-          bun -e '
-            const rel = JSON.parse(process.argv[1]);
+          RELEASE_JSON="$RELEASE_JSON" TAG="$TAG" bun - <<'JS'
+            const rel = JSON.parse(process.env.RELEASE_JSON);
             if (rel.isDraft || rel.isPrerelease) {
               console.error("Release must be published (not draft or prerelease) before submitting to CWS.");
               process.exit(1);
@@ -346,16 +380,19 @@ jobs:
               "tabcurb-host-linux-arm64",
               "tabcurb-host-darwin-arm64",
               "tabcurb-host-darwin-x86_64",
+              "TabCurb-macos.zip",
+              "appcast.xml",
+              "tabcurb-install-macos.sh",
               "tabcurb-host-windows-x86_64.exe",
               "tabcurb-host-windows-arm64.exe",
               "tabcurb-host-windows-x86.exe",
             ];
             const missing = required.filter((name) => !names.has(name));
             if (missing.length > 0) {
-              console.error(`Missing release assets on ${process.argv[2]}: ${missing.join(", ")}`);
+              console.error(`Missing release assets on ${process.env.TAG}: ${missing.join(", ")}`);
               process.exit(1);
             }
-          ' "${RELEASE_JSON}" "${TAG}"
+          JS
           gh api "repos/${GITHUB_REPOSITORY}/contents/native-host/install.sh?ref=${TAG}" >/dev/null
           gh api "repos/${GITHUB_REPOSITORY}/contents/native-host/install.ps1?ref=${TAG}" >/dev/null
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then

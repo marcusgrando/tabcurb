@@ -131,6 +131,7 @@ jobs:
           NOTARY_STAGE="$TEMP_DIR/notarize"
           NOTARY_ZIP="$TEMP_DIR/tabcurb-host-macos.zip"
           NOTARY_JSON="$TEMP_DIR/notary.json"
+          NOTARIZED=0
           ORIG_KEYCHAINS=()
           while IFS= read -r line; do
             line="${line#"${line%%[![:space:]]*}"}"
@@ -140,11 +141,20 @@ jobs:
           done < <(security list-keychains -d user)
 
           cleanup() {
+            local exit_code=$?
             if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
               security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
             fi
             security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
             rm -rf "$TEMP_DIR"
+            # Fail closed on macOS Bash 3.2 where set -u aborts with a trap can exit 0.
+            if [ "$exit_code" -ne 0 ]; then
+              exit "$exit_code"
+            fi
+            if [ "$NOTARIZED" -ne 1 ]; then
+              echo "Error: macOS signing/notarization exited before Apple notarization completed." >&2
+              exit 1
+            fi
           }
           trap cleanup EXIT
 
@@ -157,7 +167,11 @@ jobs:
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN" "${ORIG_KEYCHAINS[@]}"
+          KEYCHAIN_LIST=("$KEYCHAIN")
+          if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+            KEYCHAIN_LIST+=("${ORIG_KEYCHAINS[@]}")
+          fi
+          security list-keychains -d user -s "${KEYCHAIN_LIST[@]}"
 
           security import "$CERT_PATH" \
             -k "$KEYCHAIN" \
@@ -196,18 +210,20 @@ jobs:
           cp tabcurb-host-darwin-arm64 tabcurb-host-darwin-x86_64 "$NOTARY_STAGE/"
           ditto -c -k --norsrc "$NOTARY_STAGE" "$NOTARY_ZIP"
 
-          ISSUER_ARGS=()
+          NOTARY_ARGS=(
+            submit "$NOTARY_ZIP"
+            --key "$NOTARY_KEY"
+            --key-id "$APPLE_NOTARY_KEY_ID"
+            --wait
+            --timeout 20m
+            --output-format json
+          )
           if [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
-            ISSUER_ARGS=(--issuer "$APPLE_NOTARY_ISSUER_ID")
+            NOTARY_ARGS+=(--issuer "$APPLE_NOTARY_ISSUER_ID")
           fi
 
           NOTARY_RC=0
-          xcrun notarytool submit "$NOTARY_ZIP" \
-            --key "$NOTARY_KEY" \
-            --key-id "$APPLE_NOTARY_KEY_ID" \
-            "${ISSUER_ARGS[@]}" \
-            --wait --timeout 20m \
-            --output-format json > "$NOTARY_JSON" || NOTARY_RC=$?
+          xcrun notarytool "${NOTARY_ARGS[@]}" > "$NOTARY_JSON" || NOTARY_RC=$?
 
           cat "$NOTARY_JSON"
           SUBMISSION_ID="$(jq -r '.id // empty' "$NOTARY_JSON" 2>/dev/null || true)"
@@ -215,13 +231,15 @@ jobs:
           if [ "$NOTARY_RC" -ne 0 ] || [ "$NOTARY_STATUS" != "Accepted" ]; then
             echo "Error: Apple notarization did not accept the binaries (rc=${NOTARY_RC}, status=${NOTARY_STATUS:-unknown})." >&2
             if [ -n "$SUBMISSION_ID" ]; then
-              xcrun notarytool log "$SUBMISSION_ID" \
-                --key "$NOTARY_KEY" \
-                --key-id "$APPLE_NOTARY_KEY_ID" \
-                "${ISSUER_ARGS[@]}" >&2 || true
+              LOG_ARGS=(log "$SUBMISSION_ID" --key "$NOTARY_KEY" --key-id "$APPLE_NOTARY_KEY_ID")
+              if [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
+                LOG_ARGS+=(--issuer "$APPLE_NOTARY_ISSUER_ID")
+              fi
+              xcrun notarytool "${LOG_ARGS[@]}" >&2 || true
             fi
             exit 1
           fi
+          NOTARIZED=1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: host-macos

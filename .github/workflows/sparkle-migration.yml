@@ -1,0 +1,45 @@
+name: Sign the TabCurb 0.13.4 migration feed
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main' && github.repository == 'marcusgrando/tabcurb'
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the published feed and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/macos/sparkle.sh "$RUNNER_TEMP/sparkle"
+          gh release download v0.13.4 --repo "$GITHUB_REPOSITORY" -p appcast.xml -p TabCurb-macos.zip
+          shasum -a 256 -c - <<'SUMS'
+          d0faa6ac35571efb97e1b7eb441b92ca83341137493ee68e90ef0f1bd7aac219  appcast.xml
+          cd47ebe2dc0094d7c7c4916b4caba333c8fde236eb6622819a0688dc0ee0e910  TabCurb-macos.zip
+          SUMS
+      - name: Sign the default channel for Companion 0.13.3
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          sign="$RUNNER_TEMP/sparkle/bin/sign_update"
+          "$sign" --verify --ed-key-file - appcast.xml <<< "$SPARKLE_PRIVATE_KEY"
+          sig=$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])' appcast.xml)
+          "$sign" --verify --ed-key-file - TabCurb-macos.zip "$sig" <<< "$SPARKLE_PRIVATE_KEY"
+          sed -i '' '/<sparkle:channel>v0\.13\.4<\/sparkle:channel>/d' appcast.xml
+          test "$(xmllint --xpath 'count(//item/*[local-name()="channel"])' appcast.xml)" = 0
+          "$sign" --ed-key-file - appcast.xml <<< "$SPARKLE_PRIVATE_KEY"
+          "$sign" --verify --ed-key-file - appcast.xml <<< "$SPARKLE_PRIVATE_KEY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sparkle-migration
+          path: appcast.xml
+          if-no-files-found: error

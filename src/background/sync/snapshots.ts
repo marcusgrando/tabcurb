@@ -834,22 +834,36 @@ async function readHistoryForAdoption(syncDir: string, reader: string, owner: st
   const entries = new Map<string, SnapshotIndexEntry>();
   const files = new Set(listing.files.map(file => file.relPath));
   const unindexed = new Set(files);
-  if (index.status === "ok") {
-    for (const entry of index.value.snapshots) {
-      if (entries.has(entry.id) || !isOwnedSnapshotRelPath(owner, entry.relPath) ||
-          !isValidPartCount(entry.partCount) || entry.tabCount > MAX_RESTORE_TABS ||
-          files.has(deletionPath(owner, entry.id))) return null;
-      for (const path of snapshotEntryPaths(entry)) {
-        if (!unindexed.delete(path)) return null;
-      }
-      entries.set(entry.id, entry);
-    }
-  }
+  const deleted = new Set<string>();
+  const stalePaths: string[] = [];
   for (const path of unindexed) {
     const marker = /\/deleted-([a-zA-Z0-9_-]{1,64})\.json$/.exec(path);
     if (!marker) continue;
     if (await readDeletion(syncDir, reader, owner, marker[1]!) !== "deleted") return null;
     unindexed.delete(path);
+  }
+  if (index.status === "ok") {
+    for (const entry of index.value.snapshots) {
+      if (entries.has(entry.id) || deleted.has(entry.id) || !isOwnedSnapshotRelPath(owner, entry.relPath) ||
+          !isValidPartCount(entry.partCount) || entry.tabCount > MAX_RESTORE_TABS) return null;
+      // Only the inactive installation needs its stale index repaired here.
+      const removed = files.has(deletionPath(owner, entry.id));
+      if (removed && owner === reader) return null;
+      for (const path of snapshotEntryPaths(entry)) {
+        if (removed && !files.has(path)) continue;
+        if (!unindexed.delete(path)) return null;
+        if (!removed) continue;
+        const file = await syncReadJson<unknown>(syncDir, reader, path);
+        if (!file || typeof file !== "object") return null;
+        const matches = path === entry.relPath
+          ? "id" in file && file.id === entry.id
+          : "snapshotId" in file && file.snapshotId === entry.id;
+        if (!matches) return null;
+        stalePaths.push(path);
+      }
+      if (removed) deleted.add(entry.id);
+      else entries.set(entry.id, entry);
+    }
   }
   const manifest = index.status === "ok" ? index.value : null;
   // The cloud client can deliver a different generation while snapshots are being copied.
@@ -861,7 +875,7 @@ async function readHistoryForAdoption(syncDir: string, reader: string, owner: st
     for (const path of files) if (!current.files.has(path)) return false;
     return true;
   }
-  return { index: manifest, entries, files, unindexed, unchanged };
+  return { index: manifest, entries, needsRepair: deleted.size > 0, stalePaths, files, unindexed, unchanged };
 }
 
 function sameSnapshot(a: SessionSnapshot, b: SessionSnapshot): boolean {
@@ -958,7 +972,9 @@ export async function adoptSyncedDevice(
 
     // Publish the merge once. Rotation must not discard a source backup mid-transfer.
     const migrated = additions.length;
-    if (migrated) {
+    if (migrated || target.needsRepair) {
+      const failed = await deleteSnapshotPaths(syncDir, targetDeviceId, target.stalePaths, oldDeviceId);
+      if (failed.length) return incomplete;
       const snapshots = [...target.entries.values(), ...additions].sort((a, b) => b.capturedAt - a.capturedAt);
       const published = await publishSnapshotIndex(syncDir, {
         schemaVersion: 1, deviceId: targetDeviceId, deviceName: nextIdentity.deviceName, updatedAt: now, snapshots,

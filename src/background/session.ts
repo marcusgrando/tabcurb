@@ -446,6 +446,7 @@ export async function captureSessionSnapshot(
   const httpTabs = tabs.filter(tab => isHttpUrl(tab.url));
   const eligible = httpTabs.filter(tab => tab.url.length <= MAX_SNAPSHOT_URL_LEN);
   if (eligible.length > MAX_RESTORE_TABS) {
+    if (trigger !== "manual") return null;
     throw new Error(`Cannot save more than ${MAX_RESTORE_TABS} tabs. Close some tabs and try again.`);
   }
   if (httpTabs.length && !eligible.length && trigger === "manual") {

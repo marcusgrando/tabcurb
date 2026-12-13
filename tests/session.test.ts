@@ -463,11 +463,10 @@ describe("session snapshots and recovery", () => {
     const first = await captureSessionSnapshot([...tabs, makeTab(2000, { url: "chrome://settings" })], { force: true, now });
     expect(first?.tabCount).toBe(2000);
     expect(first?.complete).toBe(true);
-    for (const force of [true, false]) {
-      await expect(captureSessionSnapshot([...tabs, makeTab(2000)], {
-        now: now + SNAPSHOT_INTERVAL_MS, force,
-      })).rejects.toThrow(/2000 tabs/);
-    }
+    const oversized = [...tabs, makeTab(2000)];
+    const later = now + SNAPSHOT_INTERVAL_MS;
+    await expect(captureSessionSnapshot(oversized, { now: later, force: true })).rejects.toThrow(/2000 tabs/);
+    expect(await captureSessionSnapshot(oversized, { now: later })).toBeNull();
     expect((await loadSnapshots()).map(s => s.id)).toEqual([first!.id]);
   });
 

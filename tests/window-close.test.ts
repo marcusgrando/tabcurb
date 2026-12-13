@@ -226,6 +226,44 @@ test("Keep acknowledged during restore survives the merge of restored tab IDs", 
   }
 });
 
+test("Sync now still publishes settings and pending backups above the capture limit", async () => {
+  const { listeners, tabs, localData, trustedSender, restore } = await worker();
+  try {
+    const syncDir = "/backups";
+    localData["tabCurb.activeSyncDir"] = syncDir;
+    localData["tabCurb.deviceIdentity"] = { deviceId: "laptop" };
+    const pending: SessionSnapshot = {
+      id: "pending", complete: true, capturedAt: 1_700_000_000_000, trigger: "manual", tabCount: 1,
+      tabs: [{ url: "https://saved.test/", title: "Saved", pinned: false, kept: false, windowId: 5 }],
+    };
+    localData["tabCurb.sessionSnapshots"] = [pending];
+    const open = Array.from({ length: 2001 }, (_, id) => ({ ...tabs[0], id, index: id }));
+    Object.assign(chrome.tabs, { query: async () => open });
+    Object.assign(chrome.permissions, { contains: async () => true });
+    const files = new Map<string, string>();
+    Object.assign(chrome.runtime, { sendNativeMessage: async (_host: string, req: {
+      cmd: string; relPath: string; content: string;
+    }) => {
+      switch (req.cmd) {
+        case "sync_get_status": return { ok: true, enabled: true, writable: true, syncDir, capabilities: ["expected_dir"] };
+        case "sync_list": return { ok: true, files: [] };
+        case "sync_read": return { ok: true, exists: files.has(req.relPath), content: files.get(req.relPath) };
+        case "sync_write":
+          files.set(req.relPath, req.content);
+          return { ok: true };
+        default: return { ok: false };
+      }
+    } });
+    const result = await new Promise(resolve => listeners.message!({ type: "sync_now" }, trustedSender, resolve));
+    expect(result).toMatchObject({ ok: true });
+    expect(files.has("devices/laptop/config-v2.json")).toBe(true);
+    expect(JSON.parse(files.get("devices/laptop/index.json")!).snapshots).toMatchObject([{ id: pending.id }]);
+    expect(localData["tabCurb.sessionSnapshots"]).toEqual([pending]);
+  } finally {
+    restore();
+  }
+});
+
 test("the 30-second alarm skips page sampling and folder I/O below the idle band with sync off", async () => {
   const { listeners, tabs, localData, restore } = await worker();
   const calls: string[] = [];

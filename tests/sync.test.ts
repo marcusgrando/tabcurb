@@ -1121,6 +1121,75 @@ describe("multi-device single-writer folder sync integration", () => {
     });
   }
 
+  for (const scenario of ["failed delete publication", "delayed files", "failed adoption publication", "a delayed part"]) {
+    test(`adoption reconciles a remote deletion after ${scenario}`, async () => {
+      const now = 1_700_000_000_000;
+      const tab = { id: 1, url: "https://work.test", windowId: 1, title: "Work", pinned: false, active: true, audible: false, discarded: false };
+      const kept = await captureSessionSnapshot([tab], { force: true, now });
+      const removedTabs = scenario === "a delayed part"
+        ? Array.from({ length: 200 }, (_, id) => ({ ...tab, id, url: `https://private.test/${id}/${"x".repeat(3000)}` }))
+        : [{ ...tab, url: "https://private.test" }];
+      const removed = await captureSessionSnapshot(removedTabs, { force: true, now: now + 1 });
+      const index = "devices/dev-mac/index.json";
+      const body = (await listSyncedSnapshots()).find(s => s.id === removed!.id)!.relPath!;
+      const part = body.replace(".json", "_p1.json");
+      const marker = `devices/dev-mac/snapshots/deleted-${removed!.id}.json`;
+      const before = new Map(virtualFs);
+      storageData = { ...storageData, "tabCurb.deviceIdentity": { deviceId: "new" }, "tabCurb.sessionSnapshots": [] };
+      approvedFolders.set("new", activeSyncDir);
+      failNextIndexWrite = scenario === "failed delete publication";
+      expect(await deleteSnapshot(removed!.id, activeSyncDir, "dev-mac")).toBe(scenario !== "failed delete publication");
+      const expectedIds = [kept!.id];
+      if (scenario === "delayed files") {
+        const added = await captureSessionSnapshot([tab], { force: true, now: now + 2 });
+        expectedIds.unshift(added!.id);
+      }
+      if (scenario !== "failed delete publication") {
+        virtualFs.set(index, before.get(index)!);
+        const delayed = scenario === "a delayed part" ? part : body;
+        expect(before.has(delayed)).toBe(true);
+        virtualFs.set(delayed, before.get(delayed)!);
+      }
+      if (scenario === "failed adoption publication") {
+        failNextIndexWrite = true;
+        expect((await adoptDeviceHistory("dev-mac")).ok).toBe(false);
+        expect((await getSyncStatus()).deviceId).toBe("new");
+      }
+      expect(await adoptDeviceHistory("dev-mac")).toEqual({ ok: true, migrated: expectedIds.length - 1 });
+      expect((await getSyncStatus()).deviceId).toBe("dev-mac");
+      expect(JSON.parse(virtualFs.get(index)!).snapshots.map((s: { id: string }) => s.id)).toEqual(expectedIds);
+      expect(virtualFs.has(body)).toBe(false);
+      expect(virtualFs.has(part)).toBe(false);
+      expect(JSON.parse(virtualFs.get(marker)!)).toEqual({ id: removed!.id });
+      expect((await syncLocalSnapshots(now + 3)).ok).toBe(true);
+      expect((await listAllSnapshots()).map(s => s.id)).toEqual(expectedIds);
+    });
+  }
+
+  test("adoption preserves the target when a deletion record or its referenced files disagree", async () => {
+    const now = 1_700_000_000_000;
+    const tab = { url: "https://saved.test", title: "Page", pinned: false, kept: false, windowId: 1 };
+    const snap = { id: "saved", capturedAt: now, complete: true, tabCount: 1, tabs: [tab] };
+    expect(await pushSnapshotToSync(snap, now)).toBe(true);
+    const [entry] = await listSyncedSnapshots();
+    storageData["tabCurb.deviceIdentity"] = { deviceId: "new" };
+    approvedFolders.set("new", activeSyncDir);
+    storageData["tabCurb.sessionSnapshots"] = [{ ...snap, id: "pending", capturedAt: now + 1 }];
+    const marker = "devices/dev-mac/snapshots/deleted-saved.json";
+    const mismatch = Array.from(snap.id, (_, i) => snap.id.slice(0, i) + "X" + snap.id.slice(i + 1));
+    for (const { record, body } of [
+      ...["", "{", "null", "{}", '{"id":"other"}', '{"id":"saved","extra":true}'].map(record => ({ record, body: snap })),
+      ...mismatch.map(id => ({ record: JSON.stringify({ id: snap.id }), body: { ...snap, id } })),
+    ]) {
+      virtualFs.set(marker, record);
+      virtualFs.set(entry!.relPath!, JSON.stringify(body));
+      const before = [...virtualFs.entries()];
+      expect((await adoptDeviceHistory("dev-mac")).ok).toBe(false);
+      expect((await getSyncStatus()).deviceId).toBe("new");
+      expect([...virtualFs.entries()]).toEqual(before);
+    }
+  });
+
   test("adopting an earlier device merges new snapshots and removes the temporary device folder", async () => {
     const now = 1_700_000_000_000;
     hostHostname = "mnag-note";
